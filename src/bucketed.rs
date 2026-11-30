@@ -84,6 +84,14 @@ pub struct BucketedAtlasAllocator {
     column_width: u16,
     num_columns: u16,
     allocated_space: i32,
+    /// Size up to which the texels introduced by [`grow`] have been claimed
+    /// through [`take_pending_rectangles`]. These are stored in the allocator's
+    /// internal coordinate space (that is, before `flip_xy` is applied).
+    ///
+    /// [`grow`]: BucketedAtlasAllocator::grow
+    /// [`take_pending_rectangles`]: BucketedAtlasAllocator::take_pending_rectangles
+    claimed_width: u16,
+    claimed_height: u16,
 }
 
 impl BucketedAtlasAllocator {
@@ -114,6 +122,8 @@ impl BucketedAtlasAllocator {
             num_columns: options.num_columns as u16,
             column_width,
             allocated_space: 0,
+            claimed_width: width,
+            claimed_height: height,
         }
     }
 
@@ -197,6 +207,83 @@ impl BucketedAtlasAllocator {
             // Add as many new columns as possible.
             self.num_columns = self.width / self.column_width;
         }
+    }
+
+    /// Take the rectangles containing texels introduced by the most recent
+    /// [`grow`] calls that have not been claimed yet.
+    ///
+    /// This is useful when the content of the atlas is uploaded to a texture:
+    /// the newly grown texels can be lazily cleared (or filled) by the caller
+    /// using the returned rectangles instead of re-uploading the whole texture.
+    ///
+    /// Rectangles are expressed in the caller's texel coordinate space and thus
+    /// account for both the regular (horizontal shelves) and vertical shelf
+    /// layouts as well as multi-column atlases.
+    ///
+    /// At most two rectangles are returned, covering the region between the
+    /// previously claimed size and the current size without overlapping:
+    ///
+    /// - a strip containing the new columns, spanning up to the previously
+    ///   claimed height, and
+    /// - a strip containing the new rows, spanning the full current width.
+    ///
+    /// When the width and the height both grow, the corner region they share is
+    /// reported only once, as part of the second strip.
+    ///
+    /// # Claiming in batches
+    ///
+    /// Calling this method after each [`grow`] only returns the rectangles
+    /// introduced by that growth. If several [`grow`] calls happen without
+    /// claiming in between, the rectangles are coalesced and a single call to
+    /// this method takes away the whole accumulated region. Already claimed
+    /// regions are never reported again.
+    ///
+    /// If the atlas has not grown (or only grew to the same size) since the
+    /// last claim, an empty vector is returned, so that re-requesting the same
+    /// size does not create any new upload work.
+    ///
+    /// Note that growing never moves existing allocations, so rectangles
+    /// returned before a growth keep pointing at the same texels.
+    ///
+    /// [`grow`]: BucketedAtlasAllocator::grow
+    pub fn take_pending_rectangles(&mut self) -> Vec<Rectangle> {
+        let mut rectangles = Vec::new();
+
+        let width = self.width;
+        let height = self.height;
+        let claimed_width = self.claimed_width;
+        let claimed_height = self.claimed_height;
+
+        debug_assert!(width >= claimed_width);
+        debug_assert!(height >= claimed_height);
+
+        if width > claimed_width && claimed_height > 0 {
+            // New columns, up to the previously claimed height.
+            let (min_x, min_y) = convert_coordinates(self.flip_xy, claimed_width, 0);
+            let (max_x, max_y) = convert_coordinates(self.flip_xy, width, claimed_height);
+
+            rectangles.push(Rectangle {
+                min: point2(min_x as i32, min_y as i32),
+                max: point2(max_x as i32, max_y as i32),
+            });
+        }
+
+        if height > claimed_height {
+            // New rows spanning the full current width. The corner where both
+            // dimensions grew is covered here and not in the strip above.
+            let (min_x, min_y) = convert_coordinates(self.flip_xy, 0, claimed_height);
+            let (max_x, max_y) = convert_coordinates(self.flip_xy, width, height);
+
+            rectangles.push(Rectangle {
+                min: point2(min_x as i32, min_y as i32),
+                max: point2(max_x as i32, max_y as i32),
+            });
+        }
+
+        self.claimed_width = width;
+        self.claimed_height = height;
+
+        rectangles
     }
 
     pub fn is_empty(&self) -> bool {
@@ -880,6 +967,193 @@ fn grow_to_fit_allocation() {
 
     // Big allocation should also succeed now.
     assert!(atlas.allocate(big_allocation).is_some());
+}
+
+#[test]
+fn pending_rectangles() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    // Nothing pending before any growth.
+    assert!(atlas.take_pending_rectangles().is_empty());
+
+    // Grow both dimensions: the new area is reported as two non-overlapping
+    // rectangles whose union covers the whole grown region exactly once.
+    atlas.grow(size2(512, 384));
+
+    let rects = atlas.take_pending_rectangles();
+    assert_eq!(rects.len(), 2);
+    assert!(!rects[0].intersects(&rects[1]));
+
+    let expected_area = (512 * 384) - (256 * 256);
+    let area: i32 = rects.iter().map(|rect| rect.area()).sum();
+    assert_eq!(area, expected_area);
+
+    // Claiming again without growing does not produce any new work.
+    assert!(atlas.take_pending_rectangles().is_empty());
+
+    // Growing to the same size does not produce any pending rectangle either.
+    atlas.grow(size2(512, 384));
+    assert!(atlas.take_pending_rectangles().is_empty());
+
+    // Grow only the height: a single full-width strip is returned.
+    atlas.grow(size2(512, 512));
+
+    let rects = atlas.take_pending_rectangles();
+    assert_eq!(rects.len(), 1);
+    assert_eq!(rects[0], Rectangle {
+        min: point2(0, 384),
+        max: point2(512, 512),
+    });
+    assert!(atlas.take_pending_rectangles().is_empty());
+
+    // Grow only the width: a single strip spanning the claimed height.
+    atlas.grow(size2(640, 512));
+
+    let rects = atlas.take_pending_rectangles();
+    assert_eq!(rects.len(), 1);
+    assert_eq!(rects[0], Rectangle {
+        min: point2(512, 0),
+        max: point2(640, 512),
+    });
+    assert!(atlas.take_pending_rectangles().is_empty());
+}
+
+#[test]
+fn pending_rectangles_accumulated() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(64, 64));
+
+    // Several growths without claiming in between: the pending rectangles are
+    // coalesced into the whole region accumulated since the last claim.
+    atlas.grow(size2(128, 64));
+    atlas.grow(size2(128, 128));
+    atlas.grow(size2(256, 256));
+
+    let rects = atlas.take_pending_rectangles();
+    assert_eq!(rects.len(), 2);
+    assert!(!rects[0].intersects(&rects[1]));
+
+    let area: i32 = rects.iter().map(|rect| rect.area()).sum();
+    assert_eq!(area, (256 * 256) - (64 * 64));
+
+    // Everything has been claimed.
+    assert!(atlas.take_pending_rectangles().is_empty());
+}
+
+#[test]
+fn pending_rectangles_batches() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(64, 64));
+
+    // First growth, claimed immediately: only the first batch is reported and
+    // the previously claimed region never comes back.
+    atlas.grow(size2(128, 64));
+
+    let first = atlas.take_pending_rectangles();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0], Rectangle {
+        min: point2(64, 0),
+        max: point2(128, 64),
+    });
+
+    // A second growth only reports what is new since the first claim.
+    atlas.grow(size2(128, 128));
+
+    let second = atlas.take_pending_rectangles();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0], Rectangle {
+        min: point2(0, 64),
+        max: point2(128, 128),
+    });
+
+    // The two batches do not overlap and together cover the whole new surface.
+    for rect in &first {
+        for other in &second {
+            assert!(!rect.intersects(other));
+        }
+    }
+
+    let area: i32 = first.iter().chain(second.iter()).map(|rect| rect.area()).sum();
+    assert_eq!(area, (128 * 128) - (64 * 64));
+
+    assert!(atlas.take_pending_rectangles().is_empty());
+}
+
+#[test]
+fn pending_rectangles_vertical_shelves() {
+    let mut atlas = BucketedAtlasAllocator::with_options(
+        size2(256, 256),
+        &AllocatorOptions {
+            vertical_shelves: true,
+            ..DEFAULT_OPTIONS
+        },
+    );
+
+    // Grow both dimensions. With vertical shelves the internal axes are
+    // swapped, so the returned rectangles use the caller's texel coordinates.
+    atlas.grow(size2(384, 512));
+
+    let rects = atlas.take_pending_rectangles();
+    assert_eq!(rects.len(), 2);
+    assert!(!rects[0].intersects(&rects[1]));
+
+    // The returned rectangles lie within the grown (caller-facing) surface.
+    for rect in &rects {
+        assert!(rect.min.x >= 0 && rect.max.x <= 384);
+        assert!(rect.min.y >= 0 && rect.max.y <= 512);
+    }
+
+    let area: i32 = rects.iter().map(|rect| rect.area()).sum();
+    assert_eq!(area, (384 * 512) - (256 * 256));
+
+    assert!(atlas.take_pending_rectangles().is_empty());
+}
+
+#[test]
+fn pending_rectangles_columns() {
+    let mut atlas = BucketedAtlasAllocator::with_options(
+        size2(64, 64),
+        &AllocatorOptions {
+            num_columns: 2,
+            ..DEFAULT_OPTIONS
+        },
+    );
+
+    // Growing the width adds new columns; the geometry is still reported using
+    // texel rectangles that are independent from the column machinery.
+    atlas.grow(size2(128, 64));
+    atlas.grow(size2(128, 128));
+
+    let rects = atlas.take_pending_rectangles();
+    assert!(!rects.is_empty());
+
+    let area: i32 = rects.iter().map(|rect| rect.area()).sum();
+    assert_eq!(area, (128 * 128) - (64 * 64));
+}
+
+#[test]
+fn pending_rectangles_preserve_allocations() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(64, 64));
+
+    let allocation = atlas.allocate(size2(16, 16)).unwrap();
+    let original_rectangle = allocation.rectangle;
+
+    // Growing does not move existing allocations.
+    atlas.grow(size2(128, 128));
+
+    let after_grow = atlas.allocate(size2(16, 16)).unwrap();
+    assert_eq!(allocation.rectangle, original_rectangle);
+    assert_ne!(after_grow.rectangle, original_rectangle);
+
+    let rects = atlas.take_pending_rectangles();
+    let area: i32 = rects.iter().map(|rect| rect.area()).sum();
+    assert_eq!(area, (128 * 128) - (64 * 64));
+
+    // Already claimed texels are not reported again after another same-size
+    // growth request.
+    atlas.grow(size2(128, 128));
+    assert!(atlas.take_pending_rectangles().is_empty());
+
+    atlas.deallocate(allocation.id);
+    atlas.deallocate(after_grow.id);
 }
 
 #[test]

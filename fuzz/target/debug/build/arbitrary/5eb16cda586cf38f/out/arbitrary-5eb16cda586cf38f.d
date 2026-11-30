@@ -1,0 +1,8 @@
+/Users/quan/fb2ws/hellodengquan/0379-etagere-3-f8c67428/fuzz/target/debug/build/arbitrary/5eb16cda586cf38f/out/arbitrary-5eb16cda586cf38f.d: /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/lib.rs /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/error.rs /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/unstructured.rs /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/size_hint.rs
+
+/Users/quan/fb2ws/hellodengquan/0379-etagere-3-f8c67428/fuzz/target/debug/build/arbitrary/5eb16cda586cf38f/out/libarbitrary-5eb16cda586cf38f.rmeta: /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/lib.rs /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/error.rs /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/unstructured.rs /Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/size_hint.rs
+
+/Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/lib.rs:
+/Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/error.rs:
+/Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/unstructured.rs:
+/Users/quan/.claude-fb2-hellodengquan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/arbitrary-0.4.7/src/size_hint.rs:
