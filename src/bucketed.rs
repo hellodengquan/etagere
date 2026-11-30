@@ -28,7 +28,7 @@ impl BucketIndex {
     const INVALID: Self = BucketIndex(u16::MAX);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
 struct Shelf {
     x: u16,
@@ -39,7 +39,7 @@ struct Shelf {
     first_bucket: BucketIndex,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
 struct Bucket {
     x: u16,
@@ -84,6 +84,124 @@ pub struct BucketedAtlasAllocator {
     column_width: u16,
     num_columns: u16,
     allocated_space: i32,
+}
+
+/// Snapshot of the allocator state used to make the allocation of a group of
+/// rectangles atomic.
+///
+/// While attempting to allocate a group, every state mutation is either
+/// recorded here so that it can be undone, or concerns shelves or buckets
+/// created after the checkpoint, which are removed by truncating the
+/// corresponding vectors on rollback.
+#[derive(Clone)]
+struct Checkpoint {
+    /// Scalar state that must be restored verbatim on rollback. This includes
+    /// the remaining height in the current column and the column cursor.
+    available_height: u16,
+    current_column: u16,
+    /// Head of the free-bucket list, which is mutated when a free bucket slot
+    /// is recycled during the attempt.
+    first_unallocated_bucket: BucketIndex,
+    allocated_space: i32,
+    /// Entries at and after these indices did not exist when the checkpoint
+    /// was taken and are dropped on rollback.
+    shelves_len: usize,
+    buckets_len: usize,
+    /// Pre-mutation state of buckets that already existed when the checkpoint
+    /// was taken and were modified during the attempt, in mutation order.
+    bucket_undo: Vec<BucketUndo>,
+    /// Pre-mutation state of shelves that already existed when the checkpoint
+    /// was taken and were modified during the attempt, in mutation order.
+    shelf_undo: Vec<ShelfUndo>,
+}
+
+#[derive(Clone)]
+struct BucketUndo {
+    index: BucketIndex,
+    /// State of the bucket before the first mutation recorded at this checkpoint.
+    bucket: Bucket,
+}
+
+#[derive(Clone)]
+struct ShelfUndo {
+    index: usize,
+    /// State of the shelf before the first mutation recorded at this checkpoint.
+    shelf: Shelf,
+}
+
+impl Checkpoint {
+    fn new(atlas: &BucketedAtlasAllocator) -> Self {
+        Checkpoint {
+            available_height: atlas.available_height,
+            current_column: atlas.current_column,
+            first_unallocated_bucket: atlas.first_unallocated_bucket,
+            allocated_space: atlas.allocated_space,
+            shelves_len: atlas.shelves.len(),
+            buckets_len: atlas.buckets.len(),
+            bucket_undo: Vec::new(),
+            shelf_undo: Vec::new(),
+        }
+    }
+
+    /// Record the pre-mutation state of a pre-existing bucket the first time
+    /// the attempt modifies it.
+    fn note_bucket(&mut self, buckets: &[Bucket], index: BucketIndex) {
+        if index.to_usize() < self.buckets_len
+            && !self.bucket_undo.iter().any(|undo| undo.index == index)
+        {
+            self.bucket_undo.push(BucketUndo {
+                index,
+                bucket: buckets[index.to_usize()].clone(),
+            });
+        }
+    }
+
+    /// Record the pre-mutation state of a pre-existing shelf the first time
+    /// the attempt modifies it.
+    fn note_shelf(&mut self, shelves: &[Shelf], index: usize) {
+        if index < self.shelves_len
+            && !self.shelf_undo.iter().any(|undo| undo.index == index)
+        {
+            self.shelf_undo.push(ShelfUndo {
+                index,
+                shelf: shelves[index].clone(),
+            });
+        }
+    }
+
+    /// Undo every mutation performed since the checkpoint, restoring the
+    /// allocator (and therefore all pre-existing allocations and their UVs)
+    /// to exactly the state it was in when the checkpoint was taken.
+    fn rollback(self, atlas: &mut BucketedAtlasAllocator) {
+        let Checkpoint {
+            available_height,
+            current_column,
+            first_unallocated_bucket,
+            allocated_space,
+            shelves_len,
+            buckets_len,
+            bucket_undo,
+            shelf_undo,
+        } = self;
+
+        // Drop shelves and buckets created during the failed attempt.
+        atlas.shelves.truncate(shelves_len);
+        atlas.buckets.truncate(buckets_len);
+
+        // Restore pre-existing entries that were mutated in place, in the
+        // reverse order in which they were first touched.
+        for undo in bucket_undo.into_iter().rev() {
+            atlas.buckets[undo.index.to_usize()] = undo.bucket;
+        }
+        for undo in shelf_undo.into_iter().rev() {
+            atlas.shelves[undo.index] = undo.shelf;
+        }
+
+        atlas.available_height = available_height;
+        atlas.current_column = current_column;
+        atlas.first_unallocated_bucket = first_unallocated_bucket;
+        atlas.allocated_space = allocated_space;
+    }
 }
 
 impl BucketedAtlasAllocator {
@@ -183,7 +301,7 @@ impl BucketedAtlasAllocator {
 
                     x += bucket_width;
 
-                    let bucket_index = self.add_bucket(bucket);
+                    let bucket_index = self.add_bucket(bucket, None);
 
                     bucket_next = bucket_index;
                 }
@@ -204,7 +322,45 @@ impl BucketedAtlasAllocator {
     }
 
     /// Allocate a rectangle in the atlas.
-    pub fn allocate(&mut self, mut requested_size: Size) -> Option<Allocation> {
+    pub fn allocate(&mut self, requested_size: Size) -> Option<Allocation> {
+        self.allocate_inner(requested_size, None)
+    }
+
+    /// Atomically allocate a group of rectangles in the atlas.
+    ///
+    /// All rectangles are allocated together: either every member gets a spot
+    /// or none of them does. If any member cannot be placed, every mutation
+    /// performed while attempting the group is undone. In particular the bucket
+    /// cursors (free space and item counts), any newly created buckets and
+    /// shelves, the current column and the remaining column height are restored
+    /// to what they were before the call. Allocations made earlier (including
+    /// their UV coordinates) remain valid and unchanged.
+    ///
+    /// On success, the returned allocations are in the same order as the
+    /// requested sizes.
+    pub fn allocate_group(&mut self, requested_sizes: &[Size]) -> Option<Vec<Allocation>> {
+        let mut checkpoint = Checkpoint::new(self);
+        let mut allocations = Vec::with_capacity(requested_sizes.len());
+
+        for &requested_size in requested_sizes {
+            match self.allocate_inner(requested_size, Some(&mut checkpoint)) {
+                Some(allocation) => allocations.push(allocation),
+                None => {
+                    checkpoint.rollback(self);
+                    self.check();
+                    return None;
+                }
+            }
+        }
+
+        Some(allocations)
+    }
+
+    fn allocate_inner(
+        &mut self,
+        mut requested_size: Size,
+        mut checkpoint: Option<&mut Checkpoint>,
+    ) -> Option<Allocation> {
         if requested_size.is_empty()
             || requested_size.width > core::u16::MAX as i32
             || requested_size.height > core::u16::MAX as i32 {
@@ -234,48 +390,61 @@ impl BucketedAtlasAllocator {
             }
 
             let y_waste = shelf.height - h;
-            if y_waste > best_waste || (can_add_shelf && y_waste > h) {
+            if can_add_shelf && y_waste > h {
                 continue;
             }
 
+            // Find a fitting bucket on this shelf independently. Shelves without
+            // one (all buckets full, or too small) must not interfere with a
+            // selection made on an earlier shelf.
+            let mut candidate = BucketIndex::INVALID;
+            let mut perfect_fit = false;
             let mut bucket_index = shelf.first_bucket;
             while bucket_index != BucketIndex::INVALID {
                 let bucket = &self.buckets[bucket_index.to_usize()];
 
                 if bucket.free_space >= w && bucket.item_count < MAX_ITEMS_PER_BIN {
+                    candidate = bucket_index;
                     if y_waste == 0 && bucket.free_space == w {
-                        selected_shelf = shelf_index;
-                        selected_bucket = bucket_index;
-
-                        break 'shelves;
+                        perfect_fit = true;
                     }
-
-                    if y_waste < best_waste {
-                        best_waste = y_waste;
-                        selected_shelf = shelf_index;
-                        selected_bucket = bucket_index;
-                        break;
-                    }
+                    break;
                 }
 
                 bucket_index = bucket.next;
+            }
+
+            if candidate == BucketIndex::INVALID {
+                continue;
+            }
+
+            // Keep the bucket with the least vertical waste. A strict comparison
+            // preserves the original first-shelf tie-breaking behavior.
+            if selected_bucket == BucketIndex::INVALID || y_waste < best_waste {
+                selected_shelf = shelf_index;
+                selected_bucket = candidate;
+                best_waste = y_waste;
+            }
+
+            if perfect_fit && y_waste == 0 {
+                break 'shelves;
             }
         }
 
         if selected_bucket == BucketIndex::INVALID {
             if can_add_shelf {
-                selected_shelf = self.add_shelf(w, h);
+                selected_shelf = self.add_shelf(w, h, checkpoint.as_deref_mut());
                 selected_bucket = self.shelves[selected_shelf].first_bucket;
             } else {
                 // Attempt to merge some empty shelves to make a big enough spot.
-                let selected = self.coalesce_shelves(w, h);
+                let selected = self.coalesce_shelves(w, h, checkpoint.as_deref_mut());
                 selected_shelf = selected.0;
                 selected_bucket = selected.1;
             }
         }
 
         if selected_bucket != BucketIndex::INVALID {
-            return self.alloc_from_bucket(selected_shelf, selected_bucket, w);
+            return self.alloc_from_bucket(selected_shelf, selected_bucket, w, checkpoint);
         }
 
         return  None;
@@ -302,7 +471,17 @@ impl BucketedAtlasAllocator {
         (self.width as i32 * self.height as i32) - self.allocated_space
     }
 
-    fn alloc_from_bucket(&mut self, shelf_index: usize, bucket_index: BucketIndex, width: u16) -> Option<Allocation> {
+    fn alloc_from_bucket(
+        &mut self,
+        shelf_index: usize,
+        bucket_index: BucketIndex,
+        width: u16,
+        mut checkpoint: Option<&mut Checkpoint>,
+    ) -> Option<Allocation> {
+        if let Some(checkpoint) = &mut checkpoint {
+            checkpoint.note_bucket(&self.buckets, bucket_index);
+        }
+
         let shelf = &mut self.shelves[shelf_index];
         let bucket = &mut self.buckets[bucket_index.to_usize()];
 
@@ -338,13 +517,18 @@ impl BucketedAtlasAllocator {
         Some(Allocation { id, rectangle })
     }
 
-    fn add_bucket(&mut self, mut bucket: Bucket) -> BucketIndex {
+    fn add_bucket(&mut self, mut bucket: Bucket, mut checkpoint: Option<&mut Checkpoint>) -> BucketIndex {
         let mut bucket_index = self.first_unallocated_bucket;
 
         if bucket_index == BucketIndex::INVALID {
             bucket_index = BucketIndex(self.buckets.len() as u16);
             self.buckets.push(bucket);
         } else {
+            if let Some(checkpoint) = &mut checkpoint {
+                // The recycled slot is overwritten; remember its previous
+                // contents so the free list can be rebuilt on rollback.
+                checkpoint.note_bucket(&self.buckets, bucket_index);
+            }
             let idx = bucket_index.to_usize();
             bucket.generation = self.buckets[idx].generation + Wrapping(1);
             self.first_unallocated_bucket = self.buckets[idx].next;
@@ -354,7 +538,7 @@ impl BucketedAtlasAllocator {
         bucket_index
     }
 
-    fn add_shelf(&mut self, width: u16, height: u16) -> usize {
+    fn add_shelf(&mut self, width: u16, height: u16, mut checkpoint: Option<&mut Checkpoint>) -> usize {
 
         let can_add_column = self.current_column + 1 < self.num_columns;
 
@@ -362,7 +546,7 @@ impl BucketedAtlasAllocator {
             // We have room to add a shelf in a new column but current one doesn't have
             // enough available space. First add a shelf to fill the current column's
             // remaining height.
-            self.add_shelf(0, self.available_height);
+            self.add_shelf(0, self.available_height, checkpoint.as_deref_mut());
             debug_assert_eq!(self.available_height, 0);
         }
 
@@ -396,7 +580,7 @@ impl BucketedAtlasAllocator {
 
             x += bucket_width;
 
-            let bucket_index = self.add_bucket(bucket);
+            let bucket_index = self.add_bucket(bucket, checkpoint.as_deref_mut());
 
             bucket_next = bucket_index;
         }
@@ -420,7 +604,7 @@ impl BucketedAtlasAllocator {
     /// The squashed shelves are not removed, their height is just set to zero so no item
     /// can go in, and they will be garbage-collected whenever there's no shelf above them.
     /// For simplicity, the bucket width is not modified.
-    fn coalesce_shelves(&mut self, w: u16, h: u16) -> (usize, BucketIndex) {
+    fn coalesce_shelves(&mut self, w: u16, h: u16, mut checkpoint: Option<&mut Checkpoint>) -> (usize, BucketIndex) {
         let len = self.shelves.len();
         let mut coalesce_range = None;
         let mut coalesced_height = 0;
@@ -458,6 +642,12 @@ impl BucketedAtlasAllocator {
         }
 
         if let Some(range) = coalesce_range {
+            if let Some(checkpoint) = &mut checkpoint {
+                for i in range.start .. range.end {
+                    checkpoint.note_shelf(&self.shelves, i);
+                }
+            }
+
             let y_top = self.shelves[range.start].y + coalesced_height;
             for i in range.start + 1 .. range.end {
                 self.shelves[i].y = y_top;
@@ -1107,4 +1297,493 @@ fn fuzz_05() {
     let mut atlas = BucketedAtlasAllocator::new(size2(2048, 2048));
 
     assert!(atlas.allocate(size2(0, -1978597547)).is_none());
+}
+
+#[test]
+fn allocate_group_success() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    let sizes = [
+        size2(32, 32),
+        size2(48, 16),
+        size2(16, 64),
+        size2(64, 64),
+    ];
+
+    let allocations = atlas.allocate_group(&sizes).unwrap();
+
+    assert_eq!(allocations.len(), sizes.len());
+
+    for (alloc, requested) in allocations.iter().zip(sizes.iter()) {
+        assert!(alloc.rectangle.size().width >= requested.width);
+        assert!(alloc.rectangle.size().height >= requested.height);
+    }
+
+    // Rectangles of an allocated group must not overlap.
+    for (i, alloc) in allocations.iter().enumerate() {
+        for other in &allocations[i + 1..] {
+            assert!(!alloc.rectangle.intersects(&other.rectangle));
+        }
+    }
+
+    // A successful group must produce the same layout as sequential allocations.
+    let mut reference = BucketedAtlasAllocator::new(size2(256, 256));
+    for (alloc, requested) in allocations.iter().zip(sizes.iter()) {
+        let reference_alloc = reference.allocate(*requested).unwrap();
+        assert_eq!(alloc.rectangle, reference_alloc.rectangle);
+    }
+
+    for alloc in allocations {
+        atlas.deallocate(alloc.id);
+    }
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_failure_is_atomic() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    // A pre-existing allocation whose UV must remain usable after the failed
+    // group allocation.
+    let preexisting = atlas.allocate(size2(64, 64)).unwrap();
+
+    let mut control = atlas.clone();
+    let control_rect = control.allocate(size2(100, 100)).unwrap().rectangle;
+
+    // The group cannot fit as a whole.
+    let group = [
+        size2(100, 100),
+        size2(100, 100),
+        size2(100, 100),
+    ];
+    assert!(atlas.allocate_group(&group).is_none());
+
+    // The failed attempt left no trace: the same allocation lands on the exact
+    // same spot as in a fresh clone that never attempted the group.
+    let after = atlas.allocate(size2(100, 100)).unwrap();
+    assert_eq!(after.rectangle, control_rect);
+
+    // The pre-existing allocation's UV coordinates are still valid and the
+    // atlas is still internally consistent.
+    assert!(atlas.allocated_space() > 0);
+    atlas.deallocate(preexisting.id);
+    atlas.deallocate(after.id);
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_restores_bucket_cursor() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    // Fill the first shelf with one item so that its bucket cursor advances.
+    let first = atlas.allocate(size2(64, 64)).unwrap();
+
+    // The first members fit into existing/new buckets but the last one does not.
+    let mut group = Vec::with_capacity(17);
+    group.extend(core::iter::repeat(size2(64, 64)).take(16));
+    group.push(size2(200, 200));
+    assert!(atlas.allocate_group(&group).is_none());
+
+    // After rollback the next allocation continues exactly where the cursor was
+    // before the attempt, matching an atlas that never made it.
+    let mut control = BucketedAtlasAllocator::new(size2(256, 256));
+    let control_first = control.allocate(size2(64, 64)).unwrap();
+    let control_next = control.allocate(size2(64, 64)).unwrap();
+
+    let next = atlas.allocate(size2(64, 64)).unwrap();
+    assert_eq!(first.rectangle, control_first.rectangle);
+    assert_eq!(next.rectangle, control_next.rectangle);
+
+    atlas.deallocate(first.id);
+    atlas.deallocate(next.id);
+    assert!(atlas.is_empty());
+}
+
+#[test]
+fn allocate_group_restores_column_and_remaining_height() {
+    let options = AllocatorOptions {
+        num_columns: 2,
+        ..DEFAULT_OPTIONS
+    };
+    let mut atlas = BucketedAtlasAllocator::with_options(size2(64, 128), &options);
+
+    // Occupy most of the first column so that the group has to open a new
+    // column before failing.
+    let preexisting = atlas.allocate(size2(24, 100)).unwrap();
+
+    let mut group = Vec::with_capacity(13);
+    group.extend(core::iter::repeat(size2(24, 24)).take(12));
+    group.push(size2(60, 120));
+    assert!(atlas.allocate_group(&group).is_none());
+
+    // The column cursor and remaining height were restored: an allocation now
+    // lands exactly where it would without the failed attempt.
+    let mut control = BucketedAtlasAllocator::with_options(size2(64, 128), &options);
+    let control_preexisting = control.allocate(size2(24, 100)).unwrap();
+    let control_next = control.allocate(size2(24, 24)).unwrap();
+
+    let next = atlas.allocate(size2(24, 24)).unwrap();
+    assert_eq!(preexisting.rectangle, control_preexisting.rectangle);
+    assert_eq!(next.rectangle, control_next.rectangle);
+
+    atlas.deallocate(preexisting.id);
+    atlas.deallocate(next.id);
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_degenerate_inputs() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    // An empty group succeeds without allocating anything.
+    assert!(atlas.allocate_group(&[]).unwrap().is_empty());
+    assert!(atlas.is_empty());
+
+    // Any invalid member makes the whole group fail without leaving a trace.
+    assert!(atlas.allocate_group(&[size2(32, 32), size2(0, 32)]).is_none());
+    assert!(atlas.allocate_group(&[size2(32, 32), size2(-4, 32)]).is_none());
+    assert!(atlas.allocate_group(&[size2(32, 32), size2(1000, 32)]).is_none());
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_rolls_back_recycled_bucket_slots() {
+    // This exercises the free-bucket list: failed group attempts recycle
+    // previously freed bucket slots through add_bucket, and rollback must
+    // restore both the overwritten slots and the free list head.
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    // Fill enough shelves to create many bucket slots, then free two shelves.
+    let mut ids = Vec::new();
+    for _ in 0..7 {
+        for _ in 0..8 {
+            ids.push(atlas.allocate(size2(32, 32)).unwrap().id);
+        }
+    }
+    for i in 0..16 {
+        atlas.deallocate(ids[i]);
+    }
+
+    let probe = atlas.clone();
+
+    // A group whose first allocations land in the recycled slots before it fails.
+    let mut group = Vec::with_capacity(41);
+    group.extend(core::iter::repeat(size2(32, 32)).take(40));
+    group.push(size2(250, 250));
+    assert!(atlas.allocate_group(&group).is_none());
+
+    assert_eq!(atlas.buckets, probe.buckets);
+    assert_eq!(atlas.shelves, probe.shelves);
+    assert_eq!(atlas.first_unallocated_bucket, probe.first_unallocated_bucket);
+    assert_eq!(atlas.available_height, probe.available_height);
+    assert_eq!(atlas.current_column, probe.current_column);
+    assert_eq!(atlas.allocated_space, probe.allocated_space);
+
+    // A second failed attempt must behave identically, proving the free list
+    // was restored to a usable state.
+    assert!(atlas.allocate_group(&group).is_none());
+    assert_eq!(atlas.buckets, probe.buckets);
+    assert_eq!(atlas.allocated_space, probe.allocated_space);
+
+    for id in ids.into_iter().skip(16) {
+        atlas.deallocate(id);
+    }
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_rolls_back_coalesced_shelves() {
+    let mut atlas = BucketedAtlasAllocator::new(size2(256, 256));
+
+    // Same layout as test_coalesce_shelves: free the first, third and fourth
+    // shelves so that the allocator can coalesce empty shelves.
+    let mut ids = Vec::new();
+    for _ in 0..7 {
+        for _ in 0..8 {
+            ids.push(atlas.allocate(size2(32, 32)).unwrap().id);
+        }
+    }
+    for i in 0..8 {
+        atlas.deallocate(ids[i]);
+    }
+    for i in 16..32 {
+        atlas.deallocate(ids[i]);
+    }
+
+    let probe = atlas.clone();
+
+    // 64x64 fits by coalescing the empty shelves, 250x250 cannot fit anywhere.
+    let group = [size2(64, 64), size2(64, 64), size2(250, 250)];
+    assert!(atlas.allocate_group(&group).is_none());
+
+    // The coalesced shelves must be restored to their original geometry.
+    assert_eq!(atlas.shelves, probe.shelves);
+    assert_eq!(atlas.buckets, probe.buckets);
+    assert_eq!(atlas.allocated_space, probe.allocated_space);
+
+    // The coalescing opportunity must still be available after rollback.
+    let coalesced = atlas.allocate(size2(64, 64)).unwrap();
+    atlas.deallocate(coalesced.id);
+
+    // Release everything still alive (indices 0..8 and 16..32 were freed above).
+    for &id in &ids[8..16] {
+        atlas.deallocate(id);
+    }
+    for &id in &ids[32..] {
+        atlas.deallocate(id);
+    }
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_vertical_shelves() {
+    let options = AllocatorOptions {
+        num_columns: 2,
+        vertical_shelves: true,
+        ..DEFAULT_OPTIONS
+    };
+    let mut atlas = BucketedAtlasAllocator::with_options(size2(128, 256), &options);
+
+    let preexisting = atlas.allocate(size2(32, 16)).unwrap();
+    let probe = atlas.clone();
+
+    let group = [size2(64, 64), size2(64, 64), size2(120, 240)];
+    assert!(atlas.allocate_group(&group).is_none());
+
+    assert_eq!(atlas.shelves, probe.shelves);
+    assert_eq!(atlas.buckets, probe.buckets);
+    assert_eq!(atlas.available_height, probe.available_height);
+    assert_eq!(atlas.current_column, probe.current_column);
+    assert_eq!(atlas.allocated_space, probe.allocated_space);
+
+    let next = atlas.allocate(size2(16, 32)).unwrap();
+    let mut control = BucketedAtlasAllocator::with_options(size2(128, 256), &options);
+    let control_preexisting = control.allocate(size2(32, 16)).unwrap();
+    let control_next = control.allocate(size2(16, 32)).unwrap();
+    assert_eq!(preexisting.rectangle, control_preexisting.rectangle);
+    assert_eq!(next.rectangle, control_next.rectangle);
+
+    atlas.deallocate(preexisting.id);
+    atlas.deallocate(next.id);
+    assert!(atlas.is_empty());
+}
+
+#[test]
+fn allocate_group_matches_independent_allocation() {
+    // Deterministic LCG so that the workload is reproducible.
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            self.0
+        }
+    }
+
+    let mut rng = Rng(0x1234_5678);
+
+    let mut atlas = BucketedAtlasAllocator::with_options(
+        size2(512, 512),
+        &AllocatorOptions {
+            alignment: size2(4, 4),
+            num_columns: 2,
+            ..DEFAULT_OPTIONS
+        },
+    );
+    let mut control = atlas.clone();
+
+    let mut live_in_atlas: Vec<Allocation> = Vec::new();
+    let mut live_in_control: Vec<Allocation> = Vec::new();
+
+    for _ in 0..400 {
+        match rng.next() % 10 {
+            0..=4 => {
+                // Single allocation: both allocators must stay in sync.
+                let size = size2(8 + (rng.next() % 120) as i32, 8 + (rng.next() % 120) as i32);
+
+                match (atlas.allocate(size), control.allocate(size)) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!(a.rectangle, b.rectangle);
+                        live_in_atlas.push(a);
+                        live_in_control.push(b);
+                    }
+                    (None, None) => {}
+                    (a, b) => panic!("diverged: {:?} vs {:?}", a.is_some(), b.is_some()),
+                }
+            }
+            5..=8 => {
+                // Group allocation: success must match independent sequential
+                // allocations, failure must leave the atlas byte-for-byte
+                // equivalent to a clone taken before the attempt.
+                let group: Vec<Size> = (0..(rng.next() % 5 + 1))
+                    .map(|_| {
+                        size2(
+                            8 + (rng.next() % 140) as i32,
+                            8 + (rng.next() % 140) as i32,
+                        )
+                    })
+                    .collect();
+
+                let probe = atlas.clone();
+                if let Some(allocations) = atlas.allocate_group(&group) {
+                    let mut expected = Vec::new();
+                    for size in &group {
+                        expected.push(control.allocate(*size).unwrap());
+                    }
+                    assert_eq!(
+                        allocations.iter().map(|a| a.rectangle).collect::<Vec<_>>(),
+                        expected.iter().map(|a| a.rectangle).collect::<Vec<_>>(),
+                    );
+                    live_in_atlas.extend(allocations);
+                    live_in_control.extend(expected);
+                } else {
+                    // Nothing changed relative to the pre-attempt clone, and the
+                    // control allocator was not touched.
+                    assert_eq!(atlas.buckets, probe.buckets);
+                    assert_eq!(atlas.shelves, probe.shelves);
+                    assert_eq!(atlas.available_height, probe.available_height);
+                    assert_eq!(atlas.current_column, probe.current_column);
+                    assert_eq!(atlas.first_unallocated_bucket, probe.first_unallocated_bucket);
+                    assert_eq!(atlas.allocated_space, probe.allocated_space);
+                }
+            }
+            _ => {
+                // Deallocate a random live item from both allocators.
+                if !live_in_atlas.is_empty() {
+                    let index = (rng.next() as usize) % live_in_atlas.len();
+
+                    let atlas_alloc = live_in_atlas.swap_remove(index);
+                    let control_alloc = live_in_control.swap_remove(index);
+
+                    atlas.deallocate(atlas_alloc.id);
+                    control.deallocate(control_alloc.id);
+                }
+            }
+        }
+
+        assert_eq!(atlas.allocated_space(), control.allocated_space());
+    }
+
+    for alloc in live_in_atlas {
+        atlas.deallocate(alloc.id);
+    }
+    for alloc in live_in_control {
+        control.deallocate(alloc.id);
+    }
+
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+    assert_eq!(control.allocated_space(), 0);
+}
+
+#[test]
+fn allocate_group_stress_equivalence() {
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            self.0
+        }
+    }
+
+    for seed in 0..200u32 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9).wrapping_add(1));
+
+        // Horizontal shelves with an arbitrary alignment and one to three
+        // columns: this is the same configuration domain as the crate's fuzz
+        // target. The vertical-shelf rollback path is covered separately by
+        // `allocate_group_vertical_shelves`.
+        let options = AllocatorOptions {
+            alignment: size2(1 + (rng.next() % 8) as i32, 1 + (rng.next() % 8) as i32),
+            num_columns: 1 + (rng.next() % 3) as i32,
+            vertical_shelves: false,
+            ..DEFAULT_OPTIONS
+        };
+
+        let mut atlas = BucketedAtlasAllocator::with_options(size2(256, 256), &options);
+        let mut control = atlas.clone();
+
+        let mut live_a: Vec<Allocation> = Vec::new();
+        let mut live_c: Vec<Allocation> = Vec::new();
+
+        for _ in 0..300 {
+            match rng.next() % 10 {
+                0..=3 => {
+                    let size = size2(
+                        1 + (rng.next() % 180) as i32,
+                        1 + (rng.next() % 180) as i32,
+                    );
+                    let a = atlas.allocate(size);
+                    let c = control.allocate(size);
+                    match (a, c) {
+                        (Some(a), Some(c)) => {
+                            assert_eq!(a.rectangle, c.rectangle);
+                            live_a.push(a);
+                            live_c.push(c);
+                        }
+                        (None, None) => {}
+                        _ => panic!("diverged single alloc"),
+                    }
+                }
+                4..=7 => {
+                    let n = rng.next() % 6 + 1;
+                    let group: Vec<Size> = (0..n)
+                        .map(|_| {
+                            size2(
+                                1 + (rng.next() % 200) as i32,
+                                1 + (rng.next() % 200) as i32,
+                            )
+                        })
+                        .collect();
+
+                    let probe = atlas.clone();
+                    if let Some(allocs) = atlas.allocate_group(&group) {
+                        let mut expected = Vec::new();
+                        for s in &group {
+                            expected.push(control.allocate(*s).unwrap());
+                        }
+                        assert_eq!(
+                            allocs.iter().map(|a| a.rectangle).collect::<Vec<_>>(),
+                            expected.iter().map(|a| a.rectangle).collect::<Vec<_>>(),
+                        );
+                        live_a.extend(allocs);
+                        live_c.extend(expected);
+                    } else {
+                        // A failed group must leave no trace at all.
+                        assert_eq!(atlas.buckets, probe.buckets);
+                        assert_eq!(atlas.shelves, probe.shelves);
+                        assert_eq!(atlas.available_height, probe.available_height);
+                        assert_eq!(atlas.current_column, probe.current_column);
+                        assert_eq!(atlas.first_unallocated_bucket, probe.first_unallocated_bucket);
+                        assert_eq!(atlas.allocated_space, probe.allocated_space);
+                    }
+                }
+                _ => {
+                    if !live_a.is_empty() {
+                        let idx = (rng.next() as usize) % live_a.len();
+                        let a = live_a.swap_remove(idx);
+                        let c = live_c.swap_remove(idx);
+                        atlas.deallocate(a.id);
+                        control.deallocate(c.id);
+                    }
+                }
+            }
+            assert_eq!(atlas.allocated_space(), control.allocated_space());
+        }
+
+        for a in live_a {
+            atlas.deallocate(a.id);
+        }
+        for c in live_c {
+            control.deallocate(c.id);
+        }
+        assert!(atlas.is_empty());
+        assert!(control.is_empty());
+        assert_eq!(atlas.allocated_space(), 0);
+    }
 }
