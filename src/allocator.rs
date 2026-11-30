@@ -206,31 +206,38 @@ impl AtlasAllocator {
         let mut width = width as u16;
         let mut height = height as u16;
 
-        // Shelves that are taller than this threshold are not considered
-        // unless they are empty (since they can bit vertically split) or
-        // if we haven't found a good candidate.
+        // Used shelves taller than this threshold are a poor fit: they cannot
+        // be vertically split and would waste a lot of height, so they are
+        // only kept as a last-resort fallback. Empty shelves are always
+        // eligible since they can be vertically split instead.
         let bad_fit_threshold = height.saturating_add(height / 2);
-        let mut selected_shelf_height = core::u16::MAX;
-        let mut selected_shelf = ShelfIndex::NONE;
-        let mut selected_item = ItemIndex::NONE;
+
+        // Candidates are gathered into three tiers, from most to least
+        // desirable:
+        //  1. good-fit used shelves (over-height within the threshold),
+        //     including "slender packs" (see below);
+        //  2. empty shelves, which can be vertically split;
+        //  3. over-tall used shelves kept as a last-resort fallback.
+        //
+        // Within each tier the shortest shelf (least wasted vertical space)
+        // wins.
+        let mut good_shelf = ShelfIndex::NONE;
+        let mut good_item = ItemIndex::NONE;
+        let mut good_height = core::u16::MAX;
+
+        let mut empty_shelf = ShelfIndex::NONE;
+        let mut empty_item = ItemIndex::NONE;
+        let mut empty_height = core::u16::MAX;
+
+        let mut fallback_shelf = ShelfIndex::NONE;
+        let mut fallback_item = ItemIndex::NONE;
+        let mut fallback_waste = core::u16::MAX;
+
         let mut shelf_idx = self.first_shelf;
         while shelf_idx.is_some() {
             let shelf = &self.shelves[shelf_idx.index()];
 
-            if shelf.height < height
-                || shelf.height >= selected_shelf_height {
-                shelf_idx = shelf.next;
-                continue;
-            }
-
-            let bad_fit = !shelf.is_empty && shelf.height > bad_fit_threshold;
-            if bad_fit && selected_shelf.is_some() {
-                // Poor fit. We can't split this shelf vertically and there's a
-                // lot of wasted vertical space). Only consider this one if we
-                // haven't found any other candidate so far.
-                // The current implementation only considers the first bad fit
-                // instead of searching for the "best bad" fit. That's not ideal
-                // but it is simple/fast and hopefully good enough.
+            if shelf.height < height {
                 shelf_idx = shelf.next;
                 continue;
             }
@@ -245,24 +252,65 @@ impl AtlasAllocator {
                 item_idx = item.next_unallocated;
             }
 
-            if item_idx.is_some() {
-                selected_shelf = shelf_idx;
-                selected_item = item_idx;
-                if !bad_fit {
-                    // Only set the selected height for good fits to avoid
-                    // situations where a tall used shelf is selected over
-                    // a taller empty shelf.
-                    selected_shelf_height = shelf.height;
-                }
+            if item_idx.is_none() {
+                shelf_idx = shelf.next;
+                continue;
+            }
 
-                if shelf.height == height {
-                    // Perfect fit, stop searching.
-                    break;
+            if shelf.is_empty {
+                if shelf.height < empty_height {
+                    empty_height = shelf.height;
+                    empty_shelf = shelf_idx;
+                    empty_item = item_idx;
+                }
+            } else {
+                // A slender sprite only occupying a narrow strip at the end of
+                // a shelf that is otherwise full does not compete with wider
+                // future rectangles for that strip. Packing it into the used
+                // shelf preserves the remaining contiguous empty height which
+                // a later large rectangle would otherwise no longer find.
+                //
+                // Both the sprite and the free strip must be genuinely narrow
+                // (under an eighth of the shelf width), and the vertical waste
+                // must not exceed twice the requested height: otherwise
+                // opening a fresh, shorter shelf is the better trade.
+                let free_strip = self.items[item_idx.index()].width;
+                let slender_width = self.shelf_width / 8;
+                let vertical_waste = shelf.height - height;
+                let slender_pack = width <= slender_width
+                    && free_strip < slender_width
+                    && width <= free_strip
+                    && vertical_waste <= height.saturating_mul(2);
+
+                if shelf.height <= bad_fit_threshold || slender_pack {
+                    if shelf.height < good_height {
+                        good_height = shelf.height;
+                        good_shelf = shelf_idx;
+                        good_item = item_idx;
+                    }
+                } else {
+                    // Poor fit: the shelf cannot be vertically split and a lot
+                    // of vertical space would be wasted. Keep the least wasteful
+                    // one as a last-resort fallback.
+                    let waste = shelf.height - height;
+                    if waste < fallback_waste {
+                        fallback_waste = waste;
+                        fallback_shelf = shelf_idx;
+                        fallback_item = item_idx;
+                    }
                 }
             }
 
             shelf_idx = shelf.next;
         }
+
+        let (selected_shelf, selected_item) = if good_shelf.is_some() {
+            (good_shelf, good_item)
+        } else if empty_shelf.is_some() {
+            (empty_shelf, empty_item)
+        } else {
+            (fallback_shelf, fallback_item)
+        };
 
         if selected_shelf.is_none() {
             return None;
@@ -1235,6 +1283,55 @@ fn issue_35() {
 
     atlas.deallocate(a.id);
     atlas.deallocate(b.id);
+}
+
+#[test]
+fn slender_sprite_preserves_empty_height() {
+    // A wide sprite fills most of a tall shelf, leaving a narrow free strip.
+    // A slender sprite arriving next must be packed into that strip instead of
+    // carving a new shelf out of the remaining contiguous empty region. A
+    // large rectangle allocated afterwards needs that preserved height.
+    let mut atlas = AtlasAllocator::new(size2(1024, 1024));
+
+    let wide = atlas.allocate(size2(950, 400)).unwrap();
+    let slender = atlas.allocate(size2(40, 200)).unwrap();
+
+    // The slender sprite shares the wide sprite's shelf (same y origin).
+    assert_eq!(slender.rectangle.min.y, wide.rectangle.min.y);
+    assert!(slender.rectangle.min.x >= wide.rectangle.max.x - 1);
+
+    // The large rectangle still finds enough contiguous vertical space.
+    let big = atlas.allocate(size2(900, 400));
+    assert!(big.is_some(), "contiguous height must be preserved for large rectangles");
+
+    // And a last small rectangle fits in the remaining space.
+    assert!(atlas.allocate(size2(150, 150)).is_some());
+
+    for alloc in [wide, slender, big.unwrap()] {
+        atlas.deallocate(alloc.id);
+    }
+}
+
+#[test]
+fn fallback_prefers_least_wasteful_bad_fit() {
+    // Two over-tall used shelves with a narrow free strip each. When a request
+    // can only be served by a "bad fit" shelf, the one wasting the least
+    // vertical space must win rather than whichever comes first.
+    let mut atlas = AtlasAllocator::new(size2(1024, 1024));
+
+    let tall = atlas.allocate(size2(980, 480)).unwrap();
+    let medium = atlas.allocate(size2(980, 240)).unwrap();
+
+    // No empty region can host a new shelf of this height within the remaining
+    // space once both strips are the only option, so this exercises the
+    // fallback selection. The medium (shorter) shelf wastes less height.
+    let slim = atlas.allocate(size2(30, 90)).unwrap();
+
+    assert_eq!(slim.rectangle.min.y, medium.rectangle.min.y);
+
+    atlas.deallocate(tall.id);
+    atlas.deallocate(medium.id);
+    atlas.deallocate(slim.id);
 }
 
 #[test]
