@@ -63,6 +63,30 @@
 //! atlas.deallocate(b.id);
 //! ```
 //!
+//! ## Guard bands
+//!
+//! Bilinear sampling can read texels just outside a tile. To keep that from
+//! bleeding in a neighboring tile's colors, request a guard band with
+//! [`AtlasAllocator::allocate_with_padding`]. It returns both the occupied
+//! rectangle (the space that is actually reserved and reclaimed) and the
+//! content rectangle where the tile's texels are uploaded:
+//!
+//! ```rust
+//! use etagere::*;
+//!
+//! let mut atlas = AtlasAllocator::new(size2(1000, 1000));
+//!
+//! // Reserve a 2-texel guard band on every side.
+//! let tile = atlas.allocate_with_padding(size2(100, 100), Padding::uniform(2)).unwrap();
+//!
+//! // Upload the image into this rectangle...
+//! let _ = tile.content_rectangle;
+//! // ...and repeat its edge texels out to the edge of this one.
+//! let _ = tile.rectangle;
+//!
+//! atlas.deallocate(tile.id);
+//! ```
+//!
 //! ## License
 //!
 //! Licensed under either of
@@ -137,6 +161,74 @@ impl Default for AllocatorOptions {
 pub struct Allocation {
     pub id: AllocId,
     pub rectangle: Rectangle,
+}
+
+/// A guard band (in texels) reserved around a tile so that bilinear sampling can
+/// clamp to the tile's own edge texels instead of reading the neighboring tiles.
+///
+/// The padding is applied symmetrically on each side of the content, so the
+/// occupied rectangle of a tile is `2 * padding.width` texels wider and
+/// `2 * padding.height` texels taller than its content rectangle.
+///
+/// The two values do not have to be equal, which makes it possible to use
+/// different horizontal and vertical strides.
+///
+/// See [`AtlasAllocator::allocate_with_padding`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
+pub struct Padding {
+    /// Number of guard band texels on the left and right sides.
+    pub width: i32,
+    /// Number of guard band texels on the top and bottom sides.
+    pub height: i32,
+}
+
+impl Padding {
+    /// No guard band. The occupied and content rectangles are identical, which
+    /// makes a padded allocation behave exactly like [`AtlasAllocator::allocate`].
+    pub const ZERO: Padding = Padding { width: 0, height: 0 };
+
+    /// Use the same number of guard band texels on every side.
+    #[inline]
+    pub fn uniform(padding: i32) -> Self {
+        Padding { width: padding, height: padding }
+    }
+}
+
+/// The result of an allocation with a guard band.
+///
+/// - `rectangle` is the rectangle that is actually occupied in the atlas,
+///   including the guard band. It is what gets tracked and reclaimed when the
+///   tile is deallocated.
+/// - `content_rectangle` is the rectangle where the tile's own texels must be
+///   uploaded. The texels of each edge row/column are then repeated into the
+///   surrounding guard band so that bilinear filtering never bleeds into a
+///   neighboring tile.
+///
+/// Both rectangles are expressed in the caller's texel coordinate system,
+/// regardless of whether vertical shelves are used internally.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serialization", derive(Serialize, Deserialize))]
+pub struct PaddedAllocation {
+    pub id: AllocId,
+    /// The whole rectangle occupied by the allocation, including the padding.
+    pub rectangle: Rectangle,
+    /// The rectangle where the content (excluding the padding) lives.
+    pub content_rectangle: Rectangle,
+}
+
+impl PaddedAllocation {
+    /// Drop the content rectangle and view the allocation as a regular
+    /// [`Allocation`] (whose rectangle is the occupied rectangle).
+    #[inline]
+    pub fn as_allocation(&self) -> Allocation {
+        Allocation {
+            id: self.id,
+            rectangle: self.rectangle,
+        }
+    }
 }
 
 /// ID referring to an allocated rectangle.

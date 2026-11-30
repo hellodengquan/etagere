@@ -1,4 +1,4 @@
-use crate::{AllocId, Allocation, AllocatorOptions, DEFAULT_OPTIONS, Size, Rectangle, point2, size2};
+use crate::{AllocId, Allocation, AllocatorOptions, DEFAULT_OPTIONS, Padding, PaddedAllocation, Size, Rectangle, point2, size2};
 use alloc::vec::Vec;
 
 const SHELF_SPLIT_THRESHOLD: u16 = 8;
@@ -59,6 +59,23 @@ struct Item {
     shelf: ShelfIndex,
     allocated: bool,
     generation: u16,
+    /// Guard band on the left and right of the content, in texels.
+    padding_width: u16,
+    /// Guard band on the top and bottom of the content, in texels.
+    padding_height: u16,
+    /// Exact width of the content rectangle (internal coordinates).
+    content_width: u16,
+    /// Exact height of the content rectangle (internal coordinates).
+    content_height: u16,
+    /// Extra shift of the content away from the shelf origin on the cross axis,
+    /// on top of the requested padding, so that the content origin lands on the
+    /// cross-axis stride. The occupied rectangle itself stays shelf-aligned, so
+    /// this only enlarges the near-side guard band and never causes overlaps.
+    content_y_offset: u16,
+    /// Cross-axis extent actually occupied by the item (internal coordinates),
+    /// equal to the occupied rectangle's height which may be shorter than the
+    /// shelf when rounding slack is present.
+    occupied_height: u16,
 }
 
 // Note: if allocating is slow we can use the guillotiere trick of storing multiple lists of free
@@ -165,6 +182,12 @@ impl AtlasAllocator {
                 shelf: current,
                 allocated: false,
                 generation: 1,
+                padding_width: 0,
+                padding_height: 0,
+                content_width: 0,
+                content_height: 0,
+                content_y_offset: 0,
+                occupied_height: 0,
             });
 
             prev = current;
@@ -185,31 +208,119 @@ impl AtlasAllocator {
     }
 
     /// Allocate a rectangle in the atlas.
-    pub fn allocate(&mut self, mut size: Size) -> Option<Allocation> {
+    pub fn allocate(&mut self, size: Size) -> Option<Allocation> {
+        self.allocate_with_padding(size, Padding::ZERO).map(|alloc| alloc.as_allocation())
+    }
+
+    /// Allocate a rectangle in the atlas surrounded by a guard band.
+    ///
+    /// The returned [`PaddedAllocation`] provides two rectangles in the caller's
+    /// texel coordinate system:
+    ///
+    /// - [`PaddedAllocation::rectangle`] is the whole occupied rectangle,
+    ///   including the requested padding on every side. This is what the
+    ///   allocator tracks and reclaims on deallocation.
+    /// - [`PaddedAllocation::content_rectangle`] is where the tile's own texels
+    ///   must be uploaded. The edge texels are then repeated into the guard band
+    ///   so that bilinear sampling at the tile's boundary never reads a
+    ///   neighboring tile.
+    ///
+    /// The padding can be specified per allocation, so padded tiles can be
+    /// mixed freely with tiles allocated through [`AtlasAllocator::allocate`]
+    /// (which is equivalent to using [`Padding::ZERO`]).
+    ///
+    /// The origin of the content rectangle is aligned to the atlas's item
+    /// alignment (see [`AllocatorOptions::alignment`]) separately on each axis,
+    /// including when horizontal and vertical shelves use different strides.
+    ///
+    /// If the padded rectangle does not fit, the atlas is left untouched:
+    /// existing handles and the remaining free space remain valid and `None`
+    /// is returned.
+    pub fn allocate_with_padding(&mut self, mut size: Size, padding: Padding) -> Option<PaddedAllocation> {
         if size.is_empty()
             || size.width > core::u16::MAX as i32
-            || size.height > core::u16::MAX as i32 {
+            || size.height > core::u16::MAX as i32
+            || padding.width < 0
+            || padding.height < 0
+            || padding.width > core::u16::MAX as i32
+            || padding.height > core::u16::MAX as i32 {
             return None;
         }
 
         adjust_size(self.alignment.width, &mut size.width);
         adjust_size(self.alignment.height, &mut size.height);
 
-        let (width, height) = convert_coordinates(self.flip_xy, size.width, size.height);
+        // The occupied size is the content size plus the guard band on each side.
+        let occupied_width = size.width.checked_add(padding.width.checked_mul(2)?)?;
+        let occupied_height = size.height.checked_add(padding.height.checked_mul(2)?)?;
+        if occupied_width > core::u16::MAX as i32 || occupied_height > core::u16::MAX as i32 {
+            return None;
+        }
+
+        let (width, height) = convert_coordinates(self.flip_xy, occupied_width, occupied_height);
 
         if width > self.shelf_width as i32 || height > self.size.height {
             return None;
         }
 
-        let height = shelf_height(height, self.size.height);
+        // Padding expressed in the allocator's internal coordinate system.
+        let (padding_x, padding_y) = convert_coordinates(
+            self.flip_xy,
+            padding.width,
+            padding.height,
+        );
+        let padding_x = padding_x as u16;
+        let padding_y = padding_y as u16;
+
+        // Stride of the cross axis (the internal y axis along which shelves are
+        // stacked). After a coordinate flip the caller's width/height components
+        // are exchanged, which is why the cross-axis stride is the caller's
+        // width alignment in the flipped case.
+        let y_stride = if self.flip_xy {
+            self.alignment.width
+        } else {
+            self.alignment.height
+        };
+        // Shelf origins are all multiples of `y_stride`, so the content origin
+        // (`shelf_origin + cross-axis padding + offset`) is stride-aligned when
+        // this offset cancels the padding's remainder. The value is identical
+        // for every shelf. The occupied rectangle still starts at the shelf
+        // origin; this extra space merely enlarges its near-side guard band.
+        let content_y_offset = if y_stride > 1 {
+            let rem = padding_y % y_stride as u16;
+            if rem == 0 { 0 } else { y_stride as u16 - rem }
+        } else {
+            0
+        };
+
+        // The shelf must be tall enough to contain the cross-axis content
+        // offset in addition to the occupied rectangle.
+        let required_height = height + content_y_offset as i32;
+        if required_height > self.size.height {
+            return None;
+        }
+        let height = shelf_height(required_height, self.size.height);
 
         let mut width = width as u16;
         let mut height = height as u16;
+
+        // Exact content size in the allocator's internal coordinate system. The
+        // content rectangle always keeps this size; any rounding applied to the
+        // occupied rectangle only enlarges the far-side guard band.
+        let (content_w, content_h) = convert_coordinates(
+            self.flip_xy,
+            size.width,
+            size.height,
+        );
+        let content_w = content_w as u16;
+        let content_h = content_h as u16;
 
         // Shelves that are taller than this threshold are not considered
         // unless they are empty (since they can bit vertically split) or
         // if we haven't found a good candidate.
         let bad_fit_threshold = height.saturating_add(height / 2);
+        // A shelf must hold both the cross-axis content offset and the item.
+        let needed_shelf_height = height + content_y_offset;
         let mut selected_shelf_height = core::u16::MAX;
         let mut selected_shelf = ShelfIndex::NONE;
         let mut selected_item = ItemIndex::NONE;
@@ -217,7 +328,7 @@ impl AtlasAllocator {
         while shelf_idx.is_some() {
             let shelf = &self.shelves[shelf_idx.index()];
 
-            if shelf.height < height
+            if shelf.height < needed_shelf_height
                 || shelf.height >= selected_shelf_height {
                 shelf_idx = shelf.next;
                 continue;
@@ -298,6 +409,12 @@ impl AtlasAllocator {
                 shelf: new_shelf_idx,
                 allocated: false,
                 generation: 1,
+                padding_width: 0,
+                padding_height: 0,
+                content_width: 0,
+                content_height: 0,
+                content_y_offset: 0,
+                occupied_height: 0,
             });
 
             self.shelves[new_shelf_idx.index()].first_item = new_item_idx;
@@ -316,18 +433,95 @@ impl AtlasAllocator {
 
         let item = self.items[selected_item.index()].clone();
 
-        if item.width - width > ITEM_SPLIT_THRESHOLD {
+        // Stride of the shelf's packing axis in internal coordinates. In the
+        // horizontal case items advance along x with the x alignment; in the
+        // vertical (flipped) case they advance along the y alignment.
+        let x_stride = if self.flip_xy {
+            self.alignment.height
+        } else {
+            self.alignment.width
+        };
+
+        // Shift the occupied item to the right within the free region so that
+        // the content origin (`occupied_origin + padding`) is a multiple of the
+        // packing stride. Any resulting leading offset stays unallocated as a
+        // gap, preserving the requested near-side guard band.
+        let gap = if x_stride > 1 {
+            let rem = (item.x + padding_x) % x_stride as u16;
+            if rem == 0 { 0 } else { x_stride as u16 - rem }
+        } else {
+            0
+        };
+
+        let item_x = item.x + gap;
+        if item_x + width > item.x + item.width {
+            // The alignment gap does not leave enough room for the occupied
+            // rectangle. Nothing has been mutated yet, so simply report failure.
+            return None;
+        }
+
+        let mut gap_idx = ItemIndex::NONE;
+        if gap > 0 {
+            // Carve the leading gap out of the free item. The gap item remains
+            // unallocated and keeps the selected item's place in both lists.
+            gap_idx = self.add_item(Item {
+                x: item.x,
+                width: gap,
+                prev: item.prev,
+                next: selected_item,
+                prev_unallocated: item.prev_unallocated,
+                next_unallocated: ItemIndex::NONE,
+                shelf: item.shelf,
+                allocated: false,
+                generation: 1,
+                padding_width: 0,
+                padding_height: 0,
+                content_width: 0,
+                content_height: 0,
+                content_y_offset: 0,
+                occupied_height: 0,
+            });
+
+            if item.prev.is_some() {
+                self.items[item.prev.index()].next = gap_idx;
+            }
+            if item.prev_unallocated.is_some() {
+                self.items[item.prev_unallocated.index()].next_unallocated = gap_idx;
+            }
+            let shelf = &mut self.shelves[selected_shelf.index()];
+            if shelf.first_unallocated == selected_item {
+                shelf.first_unallocated = gap_idx;
+            }
+            if shelf.first_item == selected_item {
+                shelf.first_item = gap_idx;
+            }
+            self.items[selected_item.index()].prev = gap_idx;
+            self.items[selected_item.index()].x = item_x;
+            self.items[selected_item.index()].width -= gap;
+            self.items[selected_item.index()].prev_unallocated = gap_idx;
+        }
+
+        if item.width - gap - width > ITEM_SPLIT_THRESHOLD {
 
             let new_item_idx = self.add_item(Item {
-                x: item.x + width,
-                width: item.width - width,
+                x: item_x + width,
+                width: item.width - gap - width,
                 prev: selected_item,
                 next: item.next,
-                prev_unallocated: item.prev_unallocated,
+                // In the common (no-gap) case the trailing item takes the selected
+                // item's place in the unallocated list, including its back pointer.
+                // When a leading gap exists it becomes the new predecessor, set below.
+                prev_unallocated: if gap == 0 { item.prev_unallocated } else { ItemIndex::NONE },
                 next_unallocated: item.next_unallocated,
                 shelf: item.shelf,
                 allocated: false,
                 generation: 1,
+                padding_width: 0,
+                padding_height: 0,
+                content_width: 0,
+                content_height: 0,
+                content_y_offset: 0,
+                occupied_height: 0,
             });
 
             self.items[selected_item.index()].width = width;
@@ -337,13 +531,20 @@ impl AtlasAllocator {
                 self.items[item.next.index()].prev = new_item_idx;
             }
 
-            // Replace the item in the "unallocated" list.
+            // Splice the trailing free item into the "unallocated" list after
+            // the leading gap (or in place of the selected item).
             let shelf = &mut self.shelves[selected_shelf.index()];
-            if shelf.first_unallocated == selected_item {
-                shelf.first_unallocated = new_item_idx;
-            }
-            if item.prev_unallocated.is_some() {
-                self.items[item.prev_unallocated.index()].next_unallocated = new_item_idx;
+            if gap == 0 {
+                if shelf.first_unallocated == selected_item {
+                    shelf.first_unallocated = new_item_idx;
+                }
+                if item.prev_unallocated.is_some() {
+                    self.items[item.prev_unallocated.index()].next_unallocated = new_item_idx;
+                }
+            } else {
+                // gap -> new -> next_unallocated in the unallocated list.
+                self.items[gap_idx.index()].next_unallocated = new_item_idx;
+                self.items[new_item_idx.index()].prev_unallocated = gap_idx;
             }
             if item.next_unallocated.is_some() {
                 self.items[item.next_unallocated.index()].prev_unallocated = new_item_idx;
@@ -351,42 +552,75 @@ impl AtlasAllocator {
         } else {
             // Remove the item from the "unallocated" list.
             let shelf = &mut self.shelves[selected_shelf.index()];
-            if shelf.first_unallocated == selected_item {
-                shelf.first_unallocated = item.next_unallocated;
-            }
-            if item.prev_unallocated.is_some() {
-                self.items[item.prev_unallocated.index()].next_unallocated = item.next_unallocated;
-            }
-            if item.next_unallocated.is_some() {
-                self.items[item.next_unallocated.index()].prev_unallocated = item.prev_unallocated;
+            if gap == 0 {
+                if shelf.first_unallocated == selected_item {
+                    shelf.first_unallocated = item.next_unallocated;
+                }
+                if item.prev_unallocated.is_some() {
+                    self.items[item.prev_unallocated.index()].next_unallocated = item.next_unallocated;
+                }
+                if item.next_unallocated.is_some() {
+                    self.items[item.next_unallocated.index()].prev_unallocated = item.prev_unallocated;
+                }
+            } else {
+                // The leading gap becomes the sole unallocated entry here.
+                self.items[gap_idx.index()].next_unallocated = item.next_unallocated;
+                if item.next_unallocated.is_some() {
+                    self.items[item.next_unallocated.index()].prev_unallocated = gap_idx;
+                }
             }
 
-            width = item.width;
+            width = item.width - gap;
         }
 
         self.items[selected_item.index()].allocated = true;
+        self.items[selected_item.index()].padding_width = padding_x;
+        self.items[selected_item.index()].padding_height = padding_y;
+        self.items[selected_item.index()].content_width = content_w;
+        self.items[selected_item.index()].content_height = content_h;
+        // The shelf height already reserves room for the cross-axis offset.
+        debug_assert!(content_y_offset + height <= shelf.height);
+        self.items[selected_item.index()].content_y_offset = content_y_offset;
+        self.items[selected_item.index()].occupied_height = height;
         let generation = self.items[selected_item.index()].generation;
 
-        let x0 = item.x;
-        let y0 = shelf.y;
-        let x1 = x0 + width;
-        let y1 = y0 + height;
+        // Build both rectangles in internal coordinates first. The occupied
+        // rectangle is shelf-aligned so it can never overlap the band another
+        // item leaves at the top of the same shelf.
+        let mut rectangle = Rectangle {
+            min: point2(item_x as i32, shelf.y as i32),
+            max: point2((item_x + width) as i32, (shelf.y + height) as i32),
+        };
 
-        let (x0, y0) = convert_coordinates(self.flip_xy, x0 as i32, y0 as i32);
-        let (x1, y1) = convert_coordinates(self.flip_xy, x1 as i32, y1 as i32);
+        // The content starts after the near-side guard band and the cross-axis
+        // alignment offset and keeps the exact requested size. Any rounding
+        // slack remains in the far-side guard band.
+        let mut content_rectangle = Rectangle {
+            min: point2(
+                item_x as i32 + padding_x as i32,
+                shelf.y as i32 + padding_y as i32 + content_y_offset as i32,
+            ),
+            max: point2(
+                item_x as i32 + padding_x as i32 + content_w as i32,
+                shelf.y as i32 + padding_y as i32 + content_y_offset as i32 + content_h as i32,
+            ),
+        };
+
+        if self.flip_xy {
+            core::mem::swap(&mut rectangle.min.x, &mut rectangle.min.y);
+            core::mem::swap(&mut rectangle.max.x, &mut rectangle.max.y);
+            core::mem::swap(&mut content_rectangle.min.x, &mut content_rectangle.min.y);
+            core::mem::swap(&mut content_rectangle.max.x, &mut content_rectangle.max.y);
+        }
 
         self.check();
 
-        let rectangle = Rectangle {
-            min: point2(x0, y0),
-            max: point2(x1, y1),
-        };
-
         self.allocated_space += rectangle.area();
 
-        Some(Allocation {
+        Some(PaddedAllocation {
             id: AllocId::new(selected_item.0, generation),
             rectangle,
+            content_rectangle,
         })
     }
 
@@ -398,8 +632,18 @@ impl AtlasAllocator {
         assert!(allocated);
         assert_eq!(generation, id.generation(), "Invalid AllocId");
 
+        // Reclaim the rectangle the item actually occupied.
+        self.allocated_space -= self.item_occupied_area(item_idx);
+
         self.items[item_idx.index()].allocated = false;
-        self.allocated_space -= width as i32 * self.shelves[shelf.index()].height as i32;
+        // Clear the per-tile metadata so that a recycled slot behaves like a
+        // fresh free item.
+        self.items[item_idx.index()].padding_width = 0;
+        self.items[item_idx.index()].padding_height = 0;
+        self.items[item_idx.index()].content_width = 0;
+        self.items[item_idx.index()].content_height = 0;
+        self.items[item_idx.index()].content_y_offset = 0;
+        self.items[item_idx.index()].occupied_height = 0;
 
         if next.is_some() && !self.items[next.index()].allocated {
             // Merge the next item into this one.
@@ -543,6 +787,93 @@ impl AtlasAllocator {
         }
     }
 
+    /// Iterate over the allocations including their content rectangles.
+    pub fn iter_padded(&self) -> PaddedIter {
+        PaddedIter {
+            atlas: self,
+            idx: 0,
+        }
+    }
+
+    fn next_padded(&self, idx: &mut usize) -> Option<PaddedAllocation> {
+        if *idx >= self.items.len() {
+            return None;
+        }
+
+        while !self.items[*idx].allocated {
+            *idx += 1;
+            if *idx >= self.items.len() {
+                return None;
+            }
+        }
+
+        let item = &self.items[*idx];
+        let shelf = &self.shelves[item.shelf.index()];
+
+        let mut rectangle = Rectangle {
+            min: point2(
+                item.x as i32,
+                shelf.y as i32,
+            ),
+            max: point2(
+                (item.x + item.width) as i32,
+                (shelf.y + item.occupied_height) as i32,
+            ),
+        };
+
+        let mut content_rectangle = Rectangle {
+            min: point2(
+                item.x as i32 + item.padding_width as i32,
+                shelf.y as i32 + item.padding_height as i32 + item.content_y_offset as i32,
+            ),
+            max: point2(
+                item.x as i32 + item.padding_width as i32 + item.content_width as i32,
+                shelf.y as i32 + item.padding_height as i32 + item.content_y_offset as i32 + item.content_height as i32,
+            ),
+        };
+
+        if self.flip_xy {
+            core::mem::swap(&mut rectangle.min.x, &mut rectangle.min.y);
+            core::mem::swap(&mut rectangle.max.x, &mut rectangle.max.y);
+            core::mem::swap(&mut content_rectangle.min.x, &mut content_rectangle.min.y);
+            core::mem::swap(&mut content_rectangle.max.x, &mut content_rectangle.max.y);
+        }
+
+        let alloc = PaddedAllocation {
+            rectangle,
+            content_rectangle,
+            id: AllocId::new(*idx as u16, item.generation),
+        };
+
+        *idx += 1;
+
+        Some(alloc)
+    }
+
+    /// Area of the rectangle actually occupied by an allocated item, in the
+    /// caller's coordinate system (so independent of the internal axis flip).
+    ///
+    /// The occupied rectangle spans the full item width on the packing axis and
+    /// the stored `occupied_height` on the cross axis, starting at the shelf
+    /// origin.
+    fn item_occupied_area(&self, idx: ItemIndex) -> i32 {
+        let item = &self.items[idx.index()];
+        let shelf = &self.shelves[item.shelf.index()];
+
+        let mut min = point2(item.x as i32, shelf.y as i32);
+        let mut max = point2(
+            (item.x + item.width) as i32,
+            (shelf.y + item.occupied_height) as i32,
+        );
+
+        if self.flip_xy {
+            core::mem::swap(&mut min.x, &mut min.y);
+            core::mem::swap(&mut max.x, &mut max.y);
+        }
+
+        Rectangle { min, max }.area()
+    }
+
     fn remove_item(&mut self, idx: ItemIndex) {
         self.items[idx.index()].next = self.free_items;
         self.free_items = idx;
@@ -684,6 +1015,19 @@ impl AtlasAllocator {
     ///
     /// The id must correspond to an existing allocation in the atlas.
     pub fn get(&self, id: AllocId) -> Rectangle {
+        self.get_padded(id).rectangle
+    }
+
+    /// Returns the allocation info associated to the allocation ID, including its
+    /// content rectangle.
+    ///
+    /// The id must correspond to an existing allocation in the atlas.
+    ///
+    /// The occupied [`PaddedAllocation::rectangle`] is identical to what
+    /// [`AtlasAllocator::get`] returns. [`PaddedAllocation::content_rectangle`]
+    /// is inset by the guard band requested at allocation time (it is equal to
+    /// the occupied rectangle for unpadded allocations).
+    pub fn get_padded(&self, id: AllocId) -> PaddedAllocation {
         let index = id.index()as usize;
         let item = &self.items[index];
 
@@ -699,16 +1043,37 @@ impl AtlasAllocator {
             ),
             max: point2(
                 (item.x + item.width) as i32,
-                (shelf.y + shelf.height) as i32,
+                (shelf.y + item.occupied_height) as i32,
+            ),
+        };
+
+        // The content starts after the near-side guard band and the cross-axis
+        // alignment offset and keeps the exact requested size. It is built in
+        // internal coordinates and swapped alongside the occupied rectangle
+        // below so that both end up in the caller's coordinate system.
+        let mut content_rectangle = Rectangle {
+            min: point2(
+                item.x as i32 + item.padding_width as i32,
+                shelf.y as i32 + item.padding_height as i32 + item.content_y_offset as i32,
+            ),
+            max: point2(
+                item.x as i32 + item.padding_width as i32 + item.content_width as i32,
+                shelf.y as i32 + item.padding_height as i32 + item.content_y_offset as i32 + item.content_height as i32,
             ),
         };
 
         if self.flip_xy {
             core::mem::swap(&mut rectangle.min.x, &mut rectangle.min.y);
             core::mem::swap(&mut rectangle.max.x, &mut rectangle.max.y);
+            core::mem::swap(&mut content_rectangle.min.x, &mut content_rectangle.min.y);
+            core::mem::swap(&mut content_rectangle.max.x, &mut content_rectangle.max.y);
         }
 
-        rectangle
+        PaddedAllocation {
+            id,
+            rectangle,
+            content_rectangle,
+        }
     }
 
     #[cfg(feature = "std")]
@@ -843,42 +1208,21 @@ impl<'l> Iterator for Iter<'l> {
     type Item = Allocation;
 
     fn next(&mut self) -> Option<Allocation> {
-        if self.idx >= self.atlas.items.len() {
-            return None;
-        }
+        self.atlas.next_padded(&mut self.idx).map(|alloc| alloc.as_allocation())
+    }
+}
 
-        while !self.atlas.items[self.idx].allocated {
-            self.idx += 1;
-            if self.idx >= self.atlas.items.len() {
-                return None;
-            }
-        }
+/// Iterator over the allocations of an atlas, including their content rectangles.
+pub struct PaddedIter<'l> {
+    atlas: &'l AtlasAllocator,
+    idx: usize,
+}
 
-        let item = &self.atlas.items[self.idx];
-        let shelf = &self.atlas.shelves[item.shelf.index()];
+impl<'l> Iterator for PaddedIter<'l> {
+    type Item = PaddedAllocation;
 
-        let mut alloc = Allocation {
-            rectangle: Rectangle {
-                min: point2(
-                    item.x as i32,
-                    shelf.y as i32,
-                ),
-                max: point2(
-                    (item.x + item.width) as i32,
-                    (shelf.y + shelf.height) as i32,
-                ),
-            },
-            id: AllocId::new(self.idx as u16, item.generation),
-        };
-
-        if self.atlas.flip_xy {
-            core::mem::swap(&mut alloc.rectangle.min.x, &mut alloc.rectangle.min.y);
-            core::mem::swap(&mut alloc.rectangle.max.x, &mut alloc.rectangle.max.y);
-        }
-
-        self.idx += 1;
-
-        Some(alloc)
+    fn next(&mut self) -> Option<PaddedAllocation> {
+        self.atlas.next_padded(&mut self.idx)
     }
 }
 
@@ -1264,4 +1608,341 @@ fn bad_fit() {
         atlas.deallocate(a2.id);
         atlas.deallocate(a3.id);
     }
+}
+
+#[test]
+fn padding_zero_matches_allocate() {
+    let mut atlas = AtlasAllocator::new(size2(1000, 1000));
+
+    let plain = atlas.allocate(size2(40, 60)).unwrap();
+    let padded = atlas.allocate_with_padding(size2(40, 60), Padding::ZERO).unwrap();
+
+    // With zero padding the occupied rectangle is identical to a plain one.
+    assert_eq!(padded.as_allocation().rectangle, padded.rectangle);
+    assert_eq!(plain.rectangle.size(), padded.rectangle.size());
+    // The content keeps the requested (aligned) size and starts at the origin.
+    assert!(padded.content_rectangle.min == padded.rectangle.min);
+    assert!(padded.content_rectangle.size().width >= 40);
+    assert!(padded.content_rectangle.size().height >= 60);
+    // Any rounding slack is pushed into the far-side band, never before the
+    // content, so the content stays inside the occupied rectangle.
+    assert!(padded.content_rectangle.max.x <= padded.rectangle.max.x);
+    assert!(padded.content_rectangle.max.y <= padded.rectangle.max.y);
+
+    assert_eq!(atlas.get(plain.id), plain.rectangle);
+    assert_eq!(atlas.get_padded(padded.id).rectangle, padded.rectangle);
+    assert_eq!(atlas.get_padded(padded.id).content_rectangle, padded.content_rectangle);
+}
+
+#[test]
+fn padding_content_and_occupied_rectangles() {
+    let mut atlas = AtlasAllocator::new(size2(1000, 1000));
+
+    let padding = Padding { width: 2, height: 3 };
+    let alloc = atlas.allocate_with_padding(size2(100, 50), padding).unwrap();
+
+    // The occupied rectangle contains the guard band on every side.
+    let occupied = alloc.rectangle;
+    let content = alloc.content_rectangle;
+
+    // The near-side band is exactly the requested padding.
+    assert_eq!(content.min.x - occupied.min.x, 2);
+    assert_eq!(content.min.y - occupied.min.y, 3);
+    // Every side has at least the requested band; rounding only enlarges the
+    // far-side band.
+    assert!(occupied.max.x - content.max.x >= 2);
+    assert!(occupied.max.y - content.max.y >= 3);
+
+    // The content keeps the requested (aligned) size.
+    assert_eq!(content.size().width, 100);
+    assert_eq!(content.size().height, 50);
+    // The occupied rectangle is at least as large as content plus both bands.
+    assert!(occupied.size().width >= 100 + 2 * 2);
+    assert!(occupied.size().height >= 50 + 2 * 3);
+
+    // Round-trip through get/get_padded.
+    assert_eq!(atlas.get(alloc.id), occupied);
+    let fetched = atlas.get_padded(alloc.id);
+    assert_eq!(fetched.rectangle, occupied);
+    assert_eq!(fetched.content_rectangle, content);
+}
+
+#[test]
+fn padding_guarantees_guard_band_between_tiles() {
+    let mut atlas = AtlasAllocator::new(size2(1000, 1000));
+
+    let padding = Padding::uniform(2);
+    let a = atlas.allocate_with_padding(size2(64, 64), padding).unwrap();
+    let b = atlas.allocate_with_padding(size2(64, 64), padding).unwrap();
+
+    // Both tiles land on the same shelf, next to each other.
+    assert_eq!(a.rectangle.min.y, b.rectangle.min.y);
+
+    // At least the full padding band (2 texels on each facing side) separates
+    // the two contents.
+    assert!(b.content_rectangle.min.x - a.content_rectangle.max.x >= 4);
+
+    // The occupied rectangles tile without overlapping.
+    assert_eq!(b.rectangle.min.x, a.rectangle.max.x);
+
+    // No occupied rectangle ever leaves the atlas.
+    for alloc in atlas.iter_padded() {
+        assert!(alloc.rectangle.min.x >= 0);
+        assert!(alloc.rectangle.min.y >= 0);
+        assert!(alloc.rectangle.max.x <= 1000);
+        assert!(alloc.rectangle.max.y <= 1000);
+    }
+}
+
+#[test]
+fn padding_mixed_with_plain_allocations() {
+    let mut atlas = AtlasAllocator::new(size2(1000, 1000));
+
+    let plain = atlas.allocate(size2(40, 40)).unwrap();
+    let padded = atlas.allocate_with_padding(size2(40, 40), Padding::uniform(2)).unwrap();
+    let plain2 = atlas.allocate(size2(40, 40)).unwrap();
+
+    let all: Vec<_> = atlas.iter_padded().collect();
+    assert_eq!(all.len(), 3);
+
+    // The plain tiles report a content rectangle that starts at the occupied
+    // origin (no near-side band) and stays within it.
+    for id in [plain.id, plain2.id] {
+        let p = atlas.get_padded(id);
+        assert_eq!(p.content_rectangle.min, p.rectangle.min);
+        assert!(p.content_rectangle.max.x <= p.rectangle.max.x);
+        assert!(p.content_rectangle.max.y <= p.rectangle.max.y);
+    }
+
+    // The padded tile keeps an inset content rectangle.
+    assert!(padded.content_rectangle.min.x > padded.rectangle.min.x);
+
+    // Occupied rectangles never overlap.
+    for i in 0..all.len() {
+        for j in (i + 1)..all.len() {
+            assert!(!all[i].rectangle.intersects(&all[j].rectangle));
+        }
+    }
+}
+
+#[test]
+fn padding_reclaims_full_occupied_range() {
+    let mut atlas = AtlasAllocator::new(size2(1000, 1000));
+
+    let padded = atlas.allocate_with_padding(size2(40, 40), Padding::uniform(4)).unwrap();
+    let occupied_before = atlas.allocated_space();
+    assert_eq!(occupied_before, padded.rectangle.area());
+
+    atlas.deallocate(padded.id);
+    assert_eq!(atlas.allocated_space(), 0);
+    assert!(atlas.is_empty());
+
+    // A plain allocation of the same occupied width can reuse the reclaimed slot.
+    let reused = atlas.allocate(padded.rectangle.size()).unwrap();
+    assert_eq!(reused.rectangle, padded.rectangle);
+    atlas.deallocate(reused.id);
+    assert!(atlas.is_empty());
+}
+
+#[test]
+fn padding_failure_leaves_atlas_untouched() {
+    let mut atlas = AtlasAllocator::new(size2(100, 100));
+
+    let keep = atlas.allocate(size2(50, 100)).unwrap();
+    let free_before = atlas.free_space();
+
+    // The content alone fits in the remaining 50px column, but with the guard
+    // band it does not. This must fail without mutating anything.
+    let result = atlas.allocate_with_padding(size2(40, 40), Padding::uniform(8));
+    assert!(result.is_none());
+
+    assert_eq!(atlas.free_space(), free_before);
+    assert_eq!(atlas.get(keep.id), keep.rectangle);
+
+    // The remaining space is still usable by an unpadded allocation.
+    let another = atlas.allocate(size2(40, 40));
+    assert!(another.is_some());
+}
+
+#[test]
+fn padding_gap_failure_leaves_atlas_untouched() {
+    // A stride large enough that the alignment gap is significant.
+    let options = AllocatorOptions {
+        alignment: size2(16, 1),
+        vertical_shelves: false,
+        num_columns: 1,
+    };
+    let mut atlas = AtlasAllocator::with_options(size2(64, 32), &options);
+
+    // Fill the first shelf's height and take most of its width, leaving a narrow
+    // free item at x=48 with no room for another shelf.
+    let keep = atlas.allocate(size2(48, 32)).unwrap();
+    let free_before = atlas.free_space();
+
+    // The occupied rectangle (content 8 + 2*2 padding = 12) fits the 16px
+    // remainder on its own, but the free item starts at x=48: with a 2px
+    // padding the content would land at x=50, which is not a multiple of the
+    // 16px stride, requiring a 14px gap that no longer leaves room. The late
+    // failure must not carve the gap or mutate any list.
+    let result = atlas.allocate_with_padding(size2(8, 8), Padding { width: 2, height: 0 });
+    assert!(result.is_none());
+
+    assert_eq!(atlas.free_space(), free_before);
+    assert_eq!(atlas.get(keep.id), keep.rectangle);
+    assert!(!atlas.is_empty());
+}
+
+#[test]
+fn padding_does_not_cross_column_or_atlas_bounds() {
+    let options = AllocatorOptions {
+        alignment: size2(1, 1),
+        vertical_shelves: false,
+        num_columns: 2,
+    };
+    let mut atlas = AtlasAllocator::with_options(size2(100, 100), &options);
+    // Each column is 50px wide.
+    let padding = Padding::uniform(4);
+
+    for _ in 0..6 {
+        let alloc = atlas.allocate_with_padding(size2(30, 10), padding);
+        if let Some(alloc) = alloc {
+            // The whole occupied rectangle must stay inside the atlas.
+            assert!(alloc.rectangle.max.x <= 100);
+            assert!(alloc.rectangle.max.y <= 100);
+            // And the requested guard band must exist on every side.
+            assert!(alloc.content_rectangle.min.x - alloc.rectangle.min.x >= 4);
+            assert!(alloc.content_rectangle.min.y - alloc.rectangle.min.y >= 4);
+            assert!(alloc.rectangle.max.x - alloc.content_rectangle.max.x >= 4);
+            assert!(alloc.rectangle.max.y - alloc.content_rectangle.max.y >= 4);
+        }
+    }
+
+    // A tile whose occupied width exceeds the 50px column cannot be allocated.
+    assert!(atlas.allocate_with_padding(size2(46, 10), padding).is_none());
+}
+
+#[test]
+fn padding_content_origin_aligned_per_axis() {
+    // Different horizontal and vertical strides.
+    let options = AllocatorOptions {
+        alignment: size2(4, 8),
+        vertical_shelves: false,
+        num_columns: 1,
+    };
+    let mut atlas = AtlasAllocator::with_options(size2(1000, 1000), &options);
+
+    let padding = Padding { width: 3, height: 5 };
+    let alloc = atlas.allocate_with_padding(size2(30, 30), padding).unwrap();
+
+    let c = alloc.content_rectangle;
+    assert_eq!(c.min.x % 4, 0, "content x origin must be a multiple of the x stride");
+    assert_eq!(c.min.y % 8, 0, "content y origin must be a multiple of the y stride");
+}
+
+#[test]
+fn padding_vertical_shelves() {
+    let options = AllocatorOptions {
+        alignment: size2(4, 8),
+        vertical_shelves: true,
+        num_columns: 2,
+    };
+    let mut atlas = AtlasAllocator::with_options(size2(128, 256), &options);
+
+    let padding = Padding { width: 2, height: 3 };
+    let a = atlas.allocate_with_padding(size2(32, 16), padding).unwrap();
+    let b = atlas.allocate_with_padding(size2(16, 32), padding).unwrap();
+
+    for alloc in [a, b] {
+        let c = alloc.content_rectangle;
+        // Caller coordinates: x aligned to width stride, y to height stride.
+        assert_eq!(c.min.x % 4, 0);
+        assert_eq!(c.min.y % 8, 0);
+
+        // Every side keeps at least the requested guard band in caller
+        // coordinates; aligning the content origin to the stride may enlarge
+        // the near-side band.
+        assert!(c.min.x - alloc.rectangle.min.x >= 2);
+        assert!(c.min.y - alloc.rectangle.min.y >= 3);
+        assert!(alloc.rectangle.max.x - c.max.x >= 2);
+        assert!(alloc.rectangle.max.y - c.max.y >= 3);
+
+        // Stays inside the atlas (whose public size is 128x256).
+        assert!(alloc.rectangle.max.x <= 128);
+        assert!(alloc.rectangle.max.y <= 256);
+    }
+
+    assert!(!a.rectangle.intersects(&b.rectangle));
+
+    // get_padded agrees with the returned value under coordinate flipping.
+    assert_eq!(atlas.get_padded(a.id).content_rectangle, a.content_rectangle);
+    assert_eq!(atlas.get_padded(b.id).rectangle, b.rectangle);
+
+    atlas.deallocate(a.id);
+    atlas.deallocate(b.id);
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
+}
+
+#[test]
+fn padding_stress_mix_and_reuse() {
+    let mut atlas = AtlasAllocator::with_options(
+        size2(512, 512),
+        &AllocatorOptions {
+            alignment: size2(4, 4),
+            vertical_shelves: false,
+            num_columns: 2,
+        },
+    );
+
+    let mut live = Vec::new();
+    let sizes = [
+        (size2(8, 8), Padding::uniform(1)),
+        (size2(16, 24), Padding { width: 2, height: 1 }),
+        (size2(40, 12), Padding::ZERO),
+        (size2(33, 17), Padding::uniform(3)),
+        (size2(64, 64), Padding { width: 1, height: 4 }),
+    ];
+
+    for round in 0..40 {
+        for (i, (size, padding)) in sizes.iter().enumerate() {
+            if let Some(alloc) = atlas.allocate_with_padding(*size, *padding) {
+                // Structural invariants on every successful allocation.
+                assert_eq!(
+                    alloc.content_rectangle.min.x % 4, 0,
+                    "round {round} item {i}: x origin not aligned"
+                );
+                assert_eq!(alloc.content_rectangle.min.y % 4, 0);
+                assert!(alloc.rectangle.max.x <= 512);
+                assert!(alloc.rectangle.max.y <= 512);
+                live.push(alloc);
+            }
+        }
+
+        // Deallocate roughly half of the live tiles.
+        let mut k = 0;
+        live.retain(|alloc| {
+            k += 1;
+            if k % 2 == 0 {
+                atlas.deallocate(alloc.id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    // No two occupied rectangles may overlap.
+    for i in 0..live.len() {
+        for j in (i + 1)..live.len() {
+            assert!(!live[i].rectangle.intersects(&live[j].rectangle));
+        }
+    }
+
+    // Tear everything down and confirm full reclamation.
+    for alloc in live.drain(..) {
+        assert_eq!(atlas.get_padded(alloc.id).id, alloc.id);
+        atlas.deallocate(alloc.id);
+    }
+    assert!(atlas.is_empty());
+    assert_eq!(atlas.allocated_space(), 0);
 }

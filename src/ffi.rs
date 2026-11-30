@@ -1,4 +1,4 @@
-use crate::{AtlasAllocator, size2};
+use crate::{AtlasAllocator, Padding, size2};
 use alloc::boxed::Box;
 
 /// 1 means OK, 0 means error.
@@ -18,6 +18,17 @@ pub struct EtagereRectangle {
     pub min_y: i32,
     pub max_x: i32,
     pub max_y: i32,
+}
+
+/// Result of an allocation with a guard band.
+///
+/// `rectangle` is the whole occupied rectangle (including the padding) while
+/// `content_rectangle` is where the tile's own texels must be uploaded.
+#[repr(C)]
+pub struct EtagerePaddedAllocation {
+    pub id: EtagereAllocationId,
+    pub rectangle: EtagereRectangle,
+    pub content_rectangle: EtagereRectangle,
 }
 
 
@@ -73,6 +84,51 @@ pub unsafe extern "C" fn etagere_atlas_allocator_allocate(allocator: &mut AtlasA
             allocation.rectangle.max_x = 0;
             allocation.rectangle.max_y = 0;
             return 0;
+        }
+    }
+}
+
+/// Allocate a rectangle surrounded by a symmetric guard band.
+///
+/// `padding_width` and `padding_height` are the numbers of guard band texels on
+/// each side (so the occupied rectangle is `2 * padding_width` wider and
+/// `2 * padding_height` taller than the requested content). On success the
+/// occupied and content rectangles are written into `allocation`.
+///
+/// Returns 1 on success and 0 if the padded rectangle does not fit, in which
+/// case the allocator is left unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn etagere_atlas_allocator_allocate_with_padding(
+    allocator: &mut AtlasAllocator,
+    width: i32,
+    height: i32,
+    padding_width: i32,
+    padding_height: i32,
+    allocation: &mut EtagerePaddedAllocation,
+) -> EtagereStatus {
+    let padding = Padding { width: padding_width, height: padding_height };
+    match allocator.allocate_with_padding(size2(width, height), padding) {
+        Some(alloc) => {
+            allocation.id = alloc.id.serialize();
+            allocation.rectangle = EtagereRectangle {
+                min_x: alloc.rectangle.min.x,
+                min_y: alloc.rectangle.min.y,
+                max_x: alloc.rectangle.max.x,
+                max_y: alloc.rectangle.max.y,
+            };
+            allocation.content_rectangle = EtagereRectangle {
+                min_x: alloc.content_rectangle.min.x,
+                min_y: alloc.content_rectangle.min.y,
+                max_x: alloc.content_rectangle.max.x,
+                max_y: alloc.content_rectangle.max.y,
+            };
+            1
+        }
+        None => {
+            allocation.id = core::u32::MAX;
+            allocation.rectangle = EtagereRectangle { min_x: 0, min_y: 0, max_x: 0, max_y: 0 };
+            allocation.content_rectangle = EtagereRectangle { min_x: 0, min_y: 0, max_x: 0, max_y: 0 };
+            0
         }
     }
 }
