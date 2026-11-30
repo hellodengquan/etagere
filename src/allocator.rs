@@ -680,6 +680,21 @@ impl AtlasAllocator {
         index as u32
     }
 
+    /// Returns true if the provided ID refers to an item that is currently
+    /// allocated in this atlas.
+    ///
+    /// This is a non-panicking alternative to the validity checks performed
+    /// by [`deallocate`](Self::deallocate) and [`get`](Self::get), useful when
+    /// the provenance of the ID is not known (for example when the ID was
+    /// deserialized or may refer to another atlas).
+    pub fn is_valid(&self, id: AllocId) -> bool {
+        let index = id.index() as usize;
+
+        index < self.items.len()
+            && self.items[index].allocated
+            && self.items[index].generation == id.generation()
+    }
+
     /// Returns the allocation info associated to the allocation ID.
     ///
     /// The id must correspond to an existing allocation in the atlas.

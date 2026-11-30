@@ -30,6 +30,11 @@
 //!   for merging consecutive empty shelves. These limitations allow faster allocation and
 //!   deallocation, making it an appealing option when the atlas is expected to hold a very
 //!   large amount of small items.
+//! - [`PagedAtlasAllocator`] spreads allocations over multiple texture pages (each page is
+//!   an [`AtlasAllocator`]). Its 64-bit [`PagedAllocId`] handles extend the per-page
+//!   [`AllocId`] with a page index and a page generation, so that allocations living at the
+//!   same local slot on different pages are distinguishable, and handles referring to a
+//!   recycled page can never resolve to textures allocated afterwards.
 //!
 //! Both allocators support:
 //! - Requiring an alignment for the items.
@@ -87,11 +92,13 @@ extern crate std;
 
 mod bucketed;
 mod allocator;
+mod paged;
 #[cfg(feature = "ffi")]
 pub mod ffi;
 
 pub use allocator::*;
 pub use bucketed::*;
+pub use paged::*;
 pub use euclid::{point2, size2};
 
 pub type Point = euclid::default::Point2D<i32>;
