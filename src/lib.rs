@@ -30,6 +30,9 @@
 //!   for merging consecutive empty shelves. These limitations allow faster allocation and
 //!   deallocation, making it an appealing option when the atlas is expected to hold a very
 //!   large amount of small items.
+//! - [`FrameBucketedAllocator`] works like the bucketed allocator but isolates each bucket
+//!   by the frame (batch) that owns it, so that all of the textures of a given frame can be
+//!   reclaimed at once even when the frames are interleaved in the atlas.
 //!
 //! Both allocators support:
 //! - Requiring an alignment for the items.
@@ -75,6 +78,7 @@
 //!
 //! [`AtlasAllocator`]: struct.AtlasAllocator.html
 //! [`BucketedAtlasAllocator`]: struct.BucketedAtlasAllocator.html
+//! [`FrameBucketedAllocator`]: struct.FrameBucketedAllocator.html
 
 #[cfg(feature = "serde")]
 #[macro_use]
@@ -87,11 +91,13 @@ extern crate std;
 
 mod bucketed;
 mod allocator;
+mod frame;
 #[cfg(feature = "ffi")]
 pub mod ffi;
 
 pub use allocator::*;
 pub use bucketed::*;
+pub use frame::*;
 pub use euclid::{point2, size2};
 
 pub type Point = euclid::default::Point2D<i32>;

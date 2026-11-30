@@ -28,3 +28,7 @@ path = "fuzz_targets/alloc_dealloc.rs"
 [[bin]]
 name = "bucketed_alloc_dealloc"
 path = "fuzz_targets/bucketed_alloc_dealloc.rs"
+
+[[bin]]
+name = "frame_alloc_dealloc"
+path = "fuzz_targets/frame_alloc_dealloc.rs"
