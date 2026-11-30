@@ -184,6 +184,12 @@ impl AtlasAllocator {
         }
     }
 
+    /// The alignment stride along the internal y axis (the direction in which
+    /// shelves are stacked).
+    fn stacking_alignment(&self) -> i32 {
+        if self.flip_xy { self.alignment.width } else { self.alignment.height }
+    }
+
     /// Allocate a rectangle in the atlas.
     pub fn allocate(&mut self, mut size: Size) -> Option<Allocation> {
         if size.is_empty()
@@ -201,7 +207,20 @@ impl AtlasAllocator {
             return None;
         }
 
-        let height = shelf_height(height, self.size.height);
+        // Round the shelf height up to a multiple of the stacking stride so
+        // that every shelf starts at a coordinate aligned along the stacking
+        // axis, for both horizontal and vertical shelves. `height` is already
+        // a multiple of the stacking stride (it was adjusted by the caller's
+        // alignment), so the rounded value never goes below it. If it does not
+        // fit in the atlas, keep the natural height instead (such a shelf spans
+        // the remaining space and only its base needs to be aligned).
+        let natural_height = shelf_height(height, self.size.height);
+        let rounded_height = round_up(natural_height, self.stacking_alignment());
+        let height = if rounded_height <= self.size.height {
+            rounded_height
+        } else {
+            height
+        };
 
         let mut width = width as u16;
         let mut height = height as u16;
@@ -831,6 +850,11 @@ fn shelf_height(size: i32, atlas_height: i32) -> i32 {
     }
 
     adjusted_size
+}
+
+fn round_up(value: i32, alignment: i32) -> i32 {
+    let rem = value % alignment;
+    if rem == 0 { value } else { value + alignment - rem }
 }
 
 /// Iterator over the allocations of an atlas.

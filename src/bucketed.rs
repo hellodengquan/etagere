@@ -136,6 +136,18 @@ impl BucketedAtlasAllocator {
         size2(w as i32, h as i32)
     }
 
+    /// The alignment stride along the internal x axis (the direction in which
+    /// the items of a shelf are laid out).
+    fn shelf_alignment(&self) -> u16 {
+        (if self.flip_xy { self.alignment.height } else { self.alignment.width }) as u16
+    }
+
+    /// The alignment stride along the internal y axis (the direction in which
+    /// shelves are stacked).
+    fn stacking_alignment(&self) -> u16 {
+        (if self.flip_xy { self.alignment.width } else { self.alignment.height }) as u16
+    }
+
     pub fn grow(&mut self, new_size: Size) {
         assert!(new_size.width < u16::MAX as i32);
         assert!(new_size.height < u16::MAX as i32);
@@ -214,11 +226,13 @@ impl BucketedAtlasAllocator {
         adjust_size(self.alignment.width, &mut requested_size.width);
         adjust_size(self.alignment.height, &mut requested_size.height);
 
-        if requested_size.width > self.column_width as i32 || requested_size.height > self.height as i32 {
+        let (w, h) = convert_coordinates(self.flip_xy, requested_size.width as u16, requested_size.height as u16);
+
+        // The column width and the atlas height are expressed in the internal
+        // (shelf) coordinate space, so compare against the converted size.
+        if w > self.column_width || h > self.height {
             return None;
         }
-
-        let (w, h) = convert_coordinates(self.flip_xy, requested_size.width as u16, requested_size.height as u16);
 
         let mut selected_shelf = core::usize::MAX;
         let mut selected_bucket = BucketIndex::INVALID;
@@ -371,10 +385,27 @@ impl BucketedAtlasAllocator {
             self.available_height = self.height;
         }
 
-        let height = shelf_height(height).min(self.available_height);
+        // Round the shelf height up to a multiple of the stride along the
+        // stacking direction so that the base of the next shelf in this column
+        // stays aligned. `height` is already a multiple of that stride (it was
+        // adjusted by the caller's alignment), so the rounded value never goes
+        // below it. If the rounding does not fit in the remaining space, fall
+        // back to the requested height, and finally clip to the remaining
+        // space when filling the end of a column.
+        let requested_height = height;
+        let natural_height = align_up(shelf_height(requested_height), self.stacking_alignment());
+        let height = if natural_height <= self.available_height {
+            natural_height
+        } else if requested_height <= self.available_height {
+            requested_height
+        } else {
+            self.available_height
+        };
         let num_buckets = self.num_buckets(width, height);
         let mut bucket_width = self.column_width / num_buckets;
-        bucket_width = bucket_width - (bucket_width % self.alignment.width as u16); // TODO
+        // Buckets are laid out along the shelf, whose stride is the alignment
+        // along the internal x axis.
+        bucket_width = bucket_width - (bucket_width % self.shelf_alignment());
         let y = self.height - self.available_height;
         self.available_height -= height;
 
@@ -705,6 +736,11 @@ fn shelf_height(mut size: u16) -> u16 {
     }
 
     size
+}
+
+fn align_up(value: u16, alignment: u16) -> u16 {
+    let rem = value % alignment;
+    if rem == 0 { value } else { value + alignment - rem }
 }
 
 fn adjust_size(alignment: i32, size: &mut i32) {
