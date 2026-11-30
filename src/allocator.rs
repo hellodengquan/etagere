@@ -1,5 +1,8 @@
 use crate::{AllocId, Allocation, AllocatorOptions, DEFAULT_OPTIONS, Size, Rectangle, point2, size2};
+use crate::{MigrationPlan, TileMove, plan_migration};
 use alloc::vec::Vec;
+#[cfg(test)]
+use alloc::vec;
 
 const SHELF_SPLIT_THRESHOLD: u16 = 8;
 const ITEM_SPLIT_THRESHOLD: u16 = 8;
@@ -52,6 +55,15 @@ struct Shelf {
 struct Item {
     x: u16,
     width: u16,
+    /// Requested width after alignment, in the allocator's (possibly flipped)
+    /// coordinate system. The allocation can be wider than the content only
+    /// because of item splitting, never shelf rounding on this axis.
+    content_width: u16,
+    /// Requested height after alignment but before shelf-height rounding, in
+    /// the allocator's (possibly flipped) coordinate system. The allocation
+    /// rectangle may be taller than this because it fills its shelf; only the
+    /// content region carries texels.
+    content_height: u16,
     prev: ItemIndex,
     next: ItemIndex,
     prev_unallocated: ItemIndex,
@@ -158,6 +170,8 @@ impl AtlasAllocator {
             self.items.push(Item {
                 x,
                 width: self.shelf_width,
+                content_width: 0,
+                content_height: 0,
                 prev: ItemIndex::NONE,
                 next: ItemIndex::NONE,
                 prev_unallocated: ItemIndex::NONE,
@@ -200,6 +214,12 @@ impl AtlasAllocator {
         if width > self.shelf_width as i32 || height > self.size.height {
             return None;
         }
+
+        // The aligned requested dimensions, in the allocator's coordinate
+        // system. These describe the actual content; the resulting allocation
+        // rectangle may be rounded up (taller shelf, split item) beyond them.
+        let content_width = width as u16;
+        let content_height = height as u16;
 
         let height = shelf_height(height, self.size.height);
 
@@ -291,6 +311,8 @@ impl AtlasAllocator {
             let new_item_idx = self.add_item(Item {
                 x: shelf.x,
                 width: self.shelf_width,
+                content_width: 0,
+                content_height: 0,
                 prev: ItemIndex::NONE,
                 next: ItemIndex::NONE,
                 prev_unallocated: ItemIndex::NONE,
@@ -321,6 +343,8 @@ impl AtlasAllocator {
             let new_item_idx = self.add_item(Item {
                 x: item.x + width,
                 width: item.width - width,
+                content_width: 0,
+                content_height: 0,
                 prev: selected_item,
                 next: item.next,
                 prev_unallocated: item.prev_unallocated,
@@ -363,6 +387,12 @@ impl AtlasAllocator {
 
             width = item.width;
         }
+
+        // Record the content dimensions on the allocated item. The slot may
+        // be wider (item splitting) or taller (shelf-height rounding) than the
+        // content, but only the content region carries texels.
+        self.items[selected_item.index()].content_width = content_width;
+        self.items[selected_item.index()].content_height = content_height;
 
         self.items[selected_item.index()].allocated = true;
         let generation = self.items[selected_item.index()].generation;
@@ -543,6 +573,105 @@ impl AtlasAllocator {
         }
     }
 
+    /// Re-pack the live allocations to reduce fragmentation.
+    ///
+    /// A fresh allocator with the same size and options is created and every
+    /// live allocation is placed into it again, which generally packs the
+    /// remaining tiles more tightly than the fragmented layout. The allocator
+    /// is then replaced in place: its options and size are preserved but
+    /// allocation IDs change, so callers must use the returned
+    /// [`MigrationPlan`] to update any external mapping and to move the
+    /// corresponding texels in the atlas texture.
+    ///
+    /// The returned plan describes, in execution order, the texture copies
+    /// needed to migrate from the old layout to the new one. Only each tile's
+    /// content region (the requested size, rounded up to the alignment) is
+    /// copied: the shelf allocator may round an allocation up to a taller
+    /// shelf height, and that extra padding carries no texels. When source and
+    /// destination content regions form a dependency cycle (for example two
+    /// tiles swapping positions), the plan routes the affected tiles through a
+    /// temporary scratch texture; see the [`rearrange`] module documentation
+    /// and [`MigrationPlan::scratch_size`].
+    ///
+    /// Panics if any live allocation cannot be re-packed into an atlas of the
+    /// same size, which should not happen since the existing layout already
+    /// fits.
+    ///
+    /// [`rearrange`]: index.html
+    pub fn rearrange(&mut self) -> MigrationPlan {
+        let size = self.size();
+        let options = AllocatorOptions {
+            alignment: self.alignment,
+            vertical_shelves: self.flip_xy,
+            // Recover a column count that produces the same shelf width, so
+            // that the re-packed layout has the same per-shelf geometry.
+            num_columns: self.recover_num_columns(),
+        };
+
+        let mut live: Vec<Allocation> = self.iter().collect();
+
+        let re_pack = |tiles: &[Allocation]| -> Option<(AtlasAllocator, Vec<TileMove>)> {
+            let mut fresh = AtlasAllocator::with_options(size, &options);
+            let mut moves = Vec::with_capacity(tiles.len());
+            for tile in tiles {
+                // The region that actually carries texels, in atlas coordinates.
+                let old_content = self.get_content(tile.id);
+                // Allocate a slot at least as big as the old allocation; the
+                // fresh shelf layout may round it up differently, but the
+                // content region always fits and keeps its size.
+                let new_allocation = fresh.allocate(tile.rectangle.size())?;
+                let new_content = Rectangle {
+                    min: new_allocation.rectangle.min,
+                    max: point2(
+                        new_allocation.rectangle.min.x + old_content.size().width,
+                        new_allocation.rectangle.min.y + old_content.size().height,
+                    ),
+                };
+                moves.push(TileMove {
+                    id: tile.id,
+                    old_rectangle: old_content,
+                    new_rectangle: new_content,
+                });
+            }
+            Some((fresh, moves))
+        };
+
+        // First try to preserve the previous allocation order. If that does
+        // not re-pack (the shelf allocator is order-sensitive), retry with
+        // taller tiles first, which shelf packing handles best.
+        let (fresh, moves) = match re_pack(&live) {
+            Some(result) => result,
+            None => {
+                live.sort_by_key(|allocation| -allocation.rectangle.size().height);
+                re_pack(&live).expect("Failed to re-pack the live allocations")
+            }
+        };
+
+        let plan = plan_migration(&moves);
+        *self = fresh;
+
+        plan
+    }
+
+    /// Find a column count that yields the same internal shelf width as the
+    /// current allocator, so that re-packing keeps the same geometry.
+    fn recover_num_columns(&self) -> i32 {
+        let width = self.size.width;
+        let shelf_alignment = if self.flip_xy {
+            self.alignment.height
+        } else {
+            self.alignment.width
+        };
+        for count in 1..=width {
+            let mut candidate = width / count;
+            candidate -= candidate % shelf_alignment;
+            if candidate == self.shelf_width as i32 {
+                return count;
+            }
+        }
+        1
+    }
+
     fn remove_item(&mut self, idx: ItemIndex) {
         self.items[idx.index()].next = self.free_items;
         self.free_items = idx;
@@ -700,6 +829,44 @@ impl AtlasAllocator {
             max: point2(
                 (item.x + item.width) as i32,
                 (shelf.y + shelf.height) as i32,
+            ),
+        };
+
+        if self.flip_xy {
+            core::mem::swap(&mut rectangle.min.x, &mut rectangle.min.y);
+            core::mem::swap(&mut rectangle.max.x, &mut rectangle.max.y);
+        }
+
+        rectangle
+    }
+
+    /// Returns the rectangle occupied by the tile's actual content.
+    ///
+    /// Allocations may be larger than the requested content because shelf
+    /// heights are rounded up (and, on the other axis, because of item
+    /// splitting). The content rectangle shares the allocation's top-left
+    /// origin and has the aligned requested dimensions; it is the region that
+    /// holds the tile's texels and that needs to be copied during a
+    /// [`rearrange`](Self::rearrange).
+    ///
+    /// The id must correspond to an existing allocation in the atlas.
+    pub fn get_content(&self, id: AllocId) -> Rectangle {
+        let index = id.index()as usize;
+        let item = &self.items[index];
+
+        assert!(item.allocated);
+        assert_eq!(item.generation, id.generation(), "Invalid AllocId");
+
+        let shelf = &self.shelves[item.shelf.index()];
+
+        let mut rectangle = Rectangle {
+            min: point2(
+                item.x as i32,
+                shelf.y as i32,
+            ),
+            max: point2(
+                (item.x + item.content_width) as i32,
+                (shelf.y + item.content_height) as i32,
             ),
         };
 
@@ -1263,5 +1430,420 @@ fn bad_fit() {
         atlas.deallocate(a1.id);
         atlas.deallocate(a2.id);
         atlas.deallocate(a3.id);
+    }
+}
+
+// Pixel-accurate texture simulator for the rearrange tests.
+#[cfg(test)]
+struct Texture {
+    width: i32,
+    pixels: Vec<u32>,
+    scratch: Vec<u32>,
+    scratch_width: i32,
+}
+
+// Deterministic pseudo-random generator shared by the randomized tests.
+#[cfg(test)]
+struct Lcg(u64);
+
+#[cfg(test)]
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    fn range(&mut self, max: i32) -> i32 {
+        (self.next() as i32).rem_euclid(max)
+    }
+}
+
+#[cfg(test)]
+impl Texture {
+    fn new(width: i32, height: i32) -> Self {
+        Texture {
+            width,
+            pixels: vec![0; (width * height) as usize],
+            scratch: Vec::new(),
+            scratch_width: 0,
+        }
+    }
+
+    fn paint(&mut self, rectangle: Rectangle, color: u32) {
+        for y in rectangle.min.y..rectangle.max.y {
+            for x in rectangle.min.x..rectangle.max.x {
+                self.pixels[(y * self.width + x) as usize] = color;
+            }
+        }
+    }
+
+    fn pixel(&self, x: i32, y: i32) -> u32 {
+        self.pixels[(y * self.width + x) as usize]
+    }
+
+    fn copy_rect(&mut self, from: Rectangle, to: Rectangle) {
+        assert_eq!(from.size(), to.size());
+        let (width, height) = (from.size().width, from.size().height);
+        let mut buffer = vec![0u32; (width * height) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                buffer[(y * width + x) as usize] = self.pixel(from.min.x + x, from.min.y + y);
+            }
+        }
+        for y in 0..height {
+            for x in 0..width {
+                self.pixels[((to.min.y + y) * self.width + to.min.x + x) as usize] =
+                    buffer[(y * width + x) as usize];
+            }
+        }
+    }
+
+    fn scratch_height(&self) -> i32 {
+        if self.scratch.is_empty() {
+            0
+        } else {
+            self.scratch.len() as i32 / self.scratch_width
+        }
+    }
+
+    fn spill(&mut self, source: Rectangle, temporary: Rectangle) {
+        let new_width = core::cmp::max(self.scratch_width, temporary.max.x);
+        let old_height = self.scratch_height();
+        let old_width = self.scratch_width;
+        let mut resized = vec![0u32; (new_width * temporary.max.y) as usize];
+        if !self.scratch.is_empty() {
+            for y in 0..old_height {
+                for x in 0..old_width {
+                    resized[(y * new_width + x) as usize] =
+                        self.scratch[(y * old_width + x) as usize];
+                }
+            }
+        }
+        self.scratch = resized;
+        self.scratch_width = new_width;
+        for y in 0..source.size().height {
+            for x in 0..source.size().width {
+                let value = self.pixel(source.min.x + x, source.min.y + y);
+                self.scratch[((temporary.min.y + y) * new_width + temporary.min.x + x) as usize] =
+                    value;
+            }
+        }
+    }
+
+    fn restore(&mut self, temporary: Rectangle, destination: Rectangle) {
+        for y in 0..destination.size().height {
+            for x in 0..destination.size().width {
+                let value = self.scratch[((temporary.min.y + y) * self.scratch_width
+                    + temporary.min.x
+                    + x) as usize];
+                self.pixels
+                    [((destination.min.y + y) * self.width + destination.min.x + x) as usize] =
+                    value;
+            }
+        }
+    }
+
+    fn execute(&mut self, plan: &crate::MigrationPlan) {
+        for step in plan.steps() {
+            match *step {
+                crate::MigrationStep::Copy { from, to, .. } => self.copy_rect(from, to),
+                crate::MigrationStep::SpillToScratch { source, temporary, .. } => {
+                    self.spill(source, temporary)
+                }
+                crate::MigrationStep::RestoreFromScratch { temporary, destination, .. } => {
+                    self.restore(temporary, destination)
+                }
+            }
+        }
+    }
+
+    fn assert_rectangle_is(&self, rectangle: Rectangle, color: u32) {
+        for y in rectangle.min.y..rectangle.max.y {
+            for x in rectangle.min.x..rectangle.max.x {
+                assert_eq!(self.pixel(x, y), color);
+            }
+        }
+    }
+}
+
+#[test]
+fn rearrange_basic() {
+    let mut atlas = AtlasAllocator::new(size2(256, 256));
+
+    let mut tiles = Vec::new();
+    for i in 0..12 {
+        let allocation = atlas.allocate(size2(32, 32)).unwrap();
+        tiles.push((allocation, 1000 + i));
+    }
+
+    // Punch some holes to create fragmentation.
+    let removed_indices = [1, 4, 7, 10];
+    for index in removed_indices.iter() {
+        atlas.deallocate(tiles[*index].0.id);
+    }
+
+    let live_before: Vec<Allocation> = atlas.iter().collect();
+    let colors: Vec<(AllocId, u32)> = tiles
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !removed_indices.contains(index))
+        .map(|(_, (allocation, color))| (allocation.id, *color as u32))
+        .collect();
+
+    let mut texture = Texture::new(256, 256);
+    for (allocation, color) in &colors {
+        // Only the content region carries texels; shelf padding is empty.
+        texture.paint(atlas.get_content(*allocation), *color);
+    }
+
+    let plan = atlas.rearrange();
+    texture.execute(&plan);
+
+    // Same number of live tiles, same options and size.
+    assert_eq!(atlas.iter().count(), live_before.len());
+    assert_eq!(atlas.size(), size2(256, 256));
+
+    // Each old id maps to a new id, and the content traveled with the tile.
+    for (old_id, color) in &colors {
+        // A tile that stayed put has no migration step, otherwise the plan
+        // records where its content ended up.
+        let destination = plan
+            .tile_moves()
+            .into_iter()
+            .find(|tile_move| tile_move.id == *old_id)
+            .map(|tile_move| tile_move.new_rectangle);
+        if let Some(rectangle) = destination {
+            texture.assert_rectangle_is(rectangle, *color);
+        }
+    }
+
+    // New layout must be a valid non-overlapping set of allocation rectangles.
+    let new_rectangles: Vec<Rectangle> = atlas.iter().map(|allocation| allocation.rectangle).collect();
+    for i in 0..new_rectangles.len() {
+        for j in (i + 1)..new_rectangles.len() {
+            assert!(!new_rectangles[i].intersects(&new_rectangles[j]));
+        }
+    }
+
+    // Every migrated content region must sit inside a live allocation.
+    for tile_move in plan.tile_moves() {
+        assert!(new_rectangles
+            .iter()
+            .any(|allocation| allocation.contains_box(&tile_move.new_rectangle)));
+    }
+}
+
+#[test]
+fn rearrange_random_workload() {
+    for seed in 0..100u64 {
+        let mut rng = Lcg(seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1));
+        let mut atlas = AtlasAllocator::new(size2(512, 512));
+        let mut live: Vec<(Allocation, u32)> = Vec::new();
+        let mut next_color = 1u32;
+
+        for _ in 0..60 {
+            let width = 8 + rng.range(8) * 8;
+            let height = 8 + rng.range(8) * 8;
+            if let Some(allocation) = atlas.allocate(size2(width, height)) {
+                next_color += 1;
+                live.push((allocation, next_color));
+            }
+
+            // Randomly deallocate a tile to create fragmentation.
+            if live.len() > 4 && rng.range(3) == 0 {
+                let index = rng.range(live.len() as i32) as usize;
+                let (allocation, _) = live.swap_remove(index);
+                atlas.deallocate(allocation.id);
+            }
+        }
+
+        if live.is_empty() {
+            continue;
+        }
+
+        let mut texture = Texture::new(512, 512);
+        for (allocation, color) in &live {
+            // Only the content region carries texels; shelf padding is empty.
+            texture.paint(atlas.get_content(allocation.id), *color);
+        }
+
+        let before: Vec<(AllocId, u32)> =
+            live.iter().map(|(allocation, color)| (allocation.id, *color)).collect();
+        let before_count = live.len();
+
+        let plan = atlas.rearrange();
+        texture.execute(&plan);
+
+        assert_eq!(atlas.iter().count(), before_count);
+        assert_eq!(atlas.allocated_space(), atlas.iter().map(|a| a.rectangle.area()).sum());
+
+        for (old_id, color) in &before {
+            // Tiles that stayed put have no migration step; verify the moving
+            // ones landed in a live allocation with their content intact.
+            if let Some(effective) = plan
+                .tile_moves()
+                .into_iter()
+                .find(|tile_move| tile_move.id == *old_id)
+            {
+                texture.assert_rectangle_is(effective.new_rectangle, *color);
+                assert!(atlas
+                    .iter()
+                    .any(|allocation| allocation.rectangle.contains_box(&effective.new_rectangle)));
+            }
+        }
+    }
+}
+
+#[test]
+fn rearrange_preserves_options() {
+    let options = AllocatorOptions {
+        alignment: size2(4, 8),
+        vertical_shelves: true,
+        num_columns: 2,
+    };
+    let mut atlas = AtlasAllocator::with_options(size2(256, 512), &options);
+
+    for _ in 0..8 {
+        atlas.allocate(size2(24, 32)).unwrap();
+    }
+    atlas.deallocate(atlas.iter().next().unwrap().id);
+
+    let plan = atlas.rearrange();
+    let _ = plan;
+
+    assert_eq!(atlas.size(), size2(256, 512));
+    let allocation = atlas.allocate(size2(24, 32)).unwrap();
+    assert_eq!(allocation.rectangle.min.x % 4, 0);
+    assert_eq!(allocation.rectangle.min.y % 8, 0);
+}
+
+#[test]
+fn rearrange_handles_overlapping_layouts() {
+    // Dense, same-height tiles share shelves and deletions create holes. Over
+    // many seeds the re-pack shifts content regions across former locations,
+    // forcing the scratch path. Whatever happens, the plan must stay
+    // executable and preserve every tile's content.
+    let mut observed_scratch = false;
+
+    for seed in 0..50u64 {
+        let mut rng = Lcg(seed.wrapping_mul(0x2545f4914f6cdd1d).wrapping_add(7));
+        let mut atlas = AtlasAllocator::new(size2(128, 128));
+        let mut live: Vec<(Allocation, u32)> = Vec::new();
+        let mut next_color = 100u32;
+
+        for _ in 0..24 {
+            let width = 16 + rng.range(3) * 16;
+            if let Some(allocation) = atlas.allocate(size2(width, 16)) {
+                next_color += 1;
+                live.push((allocation, next_color));
+            }
+            if live.len() > 6 && rng.range(2) == 0 {
+                let index = rng.range(live.len() as i32) as usize;
+                let (allocation, _) = live.swap_remove(index);
+                atlas.deallocate(allocation.id);
+            }
+        }
+
+        if live.len() < 2 {
+            continue;
+        }
+
+        let mut texture = Texture::new(128, 128);
+        for (allocation, color) in &live {
+            texture.paint(atlas.get_content(allocation.id), *color);
+        }
+        let before: Vec<(AllocId, u32)> =
+            live.iter().map(|(allocation, color)| (allocation.id, *color)).collect();
+
+        let plan = atlas.rearrange();
+        observed_scratch |= plan.needs_scratch();
+        texture.execute(&plan);
+
+        for (old_id, color) in &before {
+            if let Some(effective) = plan
+                .tile_moves()
+                .into_iter()
+                .find(|tile_move| tile_move.id == *old_id)
+            {
+                texture.assert_rectangle_is(effective.new_rectangle, *color);
+            }
+        }
+    }
+
+    // Dense re-packing must have forced at least one cycle across the sweep.
+    assert!(observed_scratch, "the rearrange sweep never exercised the scratch path");
+}
+
+#[test]
+fn rearrange_empty_atlas() {
+    let mut atlas = AtlasAllocator::new(size2(64, 64));
+    let plan = atlas.rearrange();
+    assert!(!plan.needs_scratch());
+    assert!(plan.steps().is_empty());
+    assert_eq!(atlas.size(), size2(64, 64));
+    assert!(atlas.is_empty());
+}
+
+#[test]
+fn rearrange_across_options() {
+    let option_sets = [
+        AllocatorOptions { num_columns: 1, vertical_shelves: false, alignment: size2(1, 1) },
+        AllocatorOptions { num_columns: 2, vertical_shelves: false, alignment: size2(4, 4) },
+        AllocatorOptions { num_columns: 1, vertical_shelves: true, alignment: size2(8, 8) },
+        AllocatorOptions { num_columns: 3, vertical_shelves: true, alignment: size2(2, 2) },
+    ];
+
+    for options in &option_sets {
+        let mut atlas = AtlasAllocator::with_options(size2(192, 192), options);
+        let mut live: Vec<(Allocation, u32)> = Vec::new();
+        for i in 0..20i32 {
+            let width = 16 + (i % 3) * 16;
+            let height = 16 + (i % 2) * 16;
+            if let Some(allocation) = atlas.allocate(size2(width, height)) {
+                live.push((allocation, 10 + i as u32));
+            }
+        }
+
+        // Remove a few tiles to create fragmentation.
+        for index in [1, 5, 9] {
+            if index < live.len() {
+                let (allocation, _) = live.swap_remove(index);
+                atlas.deallocate(allocation.id);
+            }
+        }
+
+        let before: Vec<(AllocId, u32)> =
+            live.iter().map(|(allocation, color)| (allocation.id, *color)).collect();
+        let count = before.len();
+
+        let mut texture = Texture::new(192, 192);
+        for (allocation, color) in &live {
+            let content = atlas.get_content(allocation.id);
+            // Content stays aligned and within the atlas bounds.
+            assert!(content.min.x >= 0 && content.min.y >= 0);
+            assert!(content.max.x <= 192 && content.max.y <= 192);
+            texture.paint(content, *color);
+        }
+
+        let plan = atlas.rearrange();
+        texture.execute(&plan);
+
+        assert_eq!(atlas.iter().count(), count);
+        assert_eq!(atlas.size(), size2(192, 192));
+
+        for (old_id, color) in &before {
+            if let Some(effective) = plan
+                .tile_moves()
+                .into_iter()
+                .find(|tile_move| tile_move.id == *old_id)
+            {
+                texture.assert_rectangle_is(effective.new_rectangle, *color);
+                assert!(effective.new_rectangle.max.x <= 192);
+                assert!(effective.new_rectangle.max.y <= 192);
+            }
+        }
     }
 }

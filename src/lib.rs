@@ -39,6 +39,18 @@
 //!   more of them.
 //! - Dumping the content of the atlas in SVG format for easy debugging.
 //!
+//! ## Defragmentation
+//!
+//! After many allocations and deallocations the atlas can become fragmented.
+//! [`AtlasAllocator::rearrange`] re-packs the live allocations more tightly and
+//! returns a [`MigrationPlan`] describing, in execution order, the texture
+//! copies needed to move the existing texels to their new location. When the
+//! old and new rectangles overlap in a way that forms a dependency cycle (for
+//! example two tiles swapping positions), the plan routes the affected tiles
+//! through a temporary scratch texture so that no texel is overwritten before
+//! it is copied. The lower-level [`plan_migration`] function builds such a plan
+//! for any pair of old and new rectangle layouts.
+//!
 //! See [`AllocatorOptions`](struct.AllocatorOptions.html)
 //!
 //! In addition, this repository contains a command-line application to experiment with and
@@ -79,20 +91,22 @@
 #[cfg(feature = "serde")]
 #[macro_use]
 pub extern crate serde;
-pub extern crate euclid;
 extern crate alloc;
+pub extern crate euclid;
 
 #[cfg(test)]
 extern crate std;
 
-mod bucketed;
 mod allocator;
+mod bucketed;
 #[cfg(feature = "ffi")]
 pub mod ffi;
+mod rearrange;
 
 pub use allocator::*;
 pub use bucketed::*;
 pub use euclid::{point2, size2};
+pub use rearrange::*;
 
 pub type Point = euclid::default::Point2D<i32>;
 pub type Size = euclid::default::Size2D<i32>;
